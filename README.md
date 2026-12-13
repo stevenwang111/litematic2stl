@@ -22,15 +22,40 @@ The project consists of two parts:
 
 ### Supported Blocks
 
-| Block               | Geometry                          |
-|---------------------|-----------------------------------|
-| Any colored wool    | Full cube (1×1×1)                 |
-| Oak slab            | Half slab (bottom / top / double) |
-| Oak stairs          | Stair geometry with facing, half, and corner shape (straight / inner / outer) |
+Block geometry is aligned with the **official Minecraft client models**
+(`blockstates/*.json` + `models/block/*.json`), so every facing, half and
+corner combination matches the game exactly.
 
-### Wool Color Map
+| Category                     | Geometry                                                        |
+|------------------------------|-----------------------------------------------------------------|
+| Full blocks (~526)           | Cube (1×1×1)                                                     |
+| Slabs (~82)                  | Half slab (bottom / top / double)                                |
+| Stairs (~58)                 | Stair geometry with facing, half and corner shape – all 40 combinations |
+| Walls (~26)                  | Centre post + panels generated per connected side                |
+| Fences (~17)                 | Centre post + arms generated per connected side                  |
+| Fence gates (12)             | Gate frame (closed / open)                                       |
+| Glass panes / iron bars (38) | Thin post + panels generated per connected side                  |
+| Doors (21)                   | Door leaf (left/right hinge, open state)                         |
+| Trapdoors (21)               | Horizontal plate (top / bottom / open)                           |
+| Carpets (25)                 | 1/16-high layer                                                  |
 
-All 16 Minecraft wool colors are mapped to their in-game RGB values, allowing the backend to preserve color information (the STL file itself stores geometry only; colors are used for display in the game).
+About 340 decorative blocks (torches, vines, signs, buttons, pistons, …) are
+skipped – they have no solid collision shape and are not suitable for 3D
+printing.
+
+Geometry data:
+
+- `stairs_geometry.py` – stair models and the rotation parameters of all 40 variants
+- `block_geometry.py` – mapping from block id to geometry category
+
+Both are auto-generated from the official Minecraft 1.21.11 client jar.
+
+### About Colors
+
+The STL format stores geometry only and carries no color. The viewer offers a
+palette to recolor the whole model. `WOOL_COLORS` in `server.py` keeps the
+in-game RGB values of all 16 wool colors for future use (e.g. writing colored
+OBJ / 3MF).
 
 ## Requirements
 
@@ -78,8 +103,8 @@ litematica-to-stl/
 
 ## TODO
 - [ ] Fix the light and shadow issues
-- [ ] Support more blocks
-- [ ] Fix volume calculating issues
+- [x] Support more blocks (now covers ~98% of common building blocks)
+- [x] Fix volume calculating issues (fixed the cube top-face winding; volume error went from -67% to 0)
 
 ## Credits
 

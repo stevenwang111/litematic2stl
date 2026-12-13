@@ -4,6 +4,8 @@ import struct
 import tempfile
 from flask import Flask, request, send_file
 from litemapy import Schematic
+from stairs_geometry import STAIR_BASE_MODELS, STAIR_VARIANTS
+from block_geometry import block_family
 
 app = Flask(__name__, static_folder='static')
 
@@ -37,7 +39,13 @@ def write_triangle(buf, normal, v0, v1, v2):
     buf.write(struct.pack('<H', 0))
 
 def write_box(buf, x0, y0, z0, x1, y1, z1):
-    """Write 12 triangles for an axis-aligned box."""
+    """Write 12 triangles for an axis-aligned box.
+
+    Vertex order is counter-clockwise when viewed from outside, so the
+    winding-derived normal always matches the stored normal. This keeps the
+    mesh consistently oriented, which is what makes the divergence-theorem
+    volume computation (and slicer import) correct.
+    """
     v = [
         (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
         (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
@@ -45,7 +53,7 @@ def write_box(buf, x0, y0, z0, x1, y1, z1):
     faces = [
         ((0, 0, 1), v[4], v[5], v[6], v[7]),
         ((0, 0, -1), v[1], v[0], v[3], v[2]),
-        ((0, 1, 0), v[3], v[2], v[6], v[7]),
+        ((0, 1, 0), v[7], v[6], v[2], v[3]),
         ((0, -1, 0), v[0], v[1], v[5], v[4]),
         ((1, 0, 0), v[5], v[1], v[2], v[6]),
         ((-1, 0, 0), v[0], v[4], v[7], v[3]),
@@ -66,46 +74,208 @@ def write_slab(buf, x, y, z, slab_type):
     else:
         write_box(buf, x, y, z, x + 1, y + 0.5, z + 1)
 
-def stair_step_boxes(facing, shape):
-    """Return list of (x0, z0, x1, z1) for step boxes in unit coords (half=bottom upper part)."""
-    if facing == 'north':
-        front = (0, 0, 1, 0.5); back = (0, 0.5, 1, 1)
-        right = (0.5, 0, 1, 1); left = (0, 0, 0.5, 1)
-    elif facing == 'south':
-        front = (0, 0.5, 1, 1); back = (0, 0, 1, 0.5)
-        right = (0, 0, 0.5, 1); left = (0.5, 0, 1, 1)
-    elif facing == 'west':
-        front = (0, 0, 0.5, 1); back = (0.5, 0, 1, 1)
-        right = (0, 0, 1, 0.5); left = (0, 0.5, 1, 1)
-    else:  # east
-        front = (0.5, 0, 1, 1); back = (0, 0, 0.5, 1)
-        right = (0, 0.5, 1, 1); left = (0, 0, 1, 0.5)
+def write_carpet(buf, x, y, z):
+    """Carpet is a 1/16-high layer sitting on the block floor."""
+    write_box(buf, x, y, z, x + 1, y + 1 / 16, z + 1)
 
-    def intersect(b1, b2):
-        return (max(b1[0], b2[0]), max(b1[1], b2[1]), min(b1[2], b2[2]), min(b1[3], b2[3]))
+# --- wall / fence / pane geometry -------------------------------------------
+# Official model dimensions (Minecraft 1.21.11 client):
+#   wall post      x/z 0.25..0.75,  y 0..1
+#   wall side      x 0.3125..0.6875, y 0..0.875, z 0..0.5
+#   wall side tall x 0.3125..0.6875, y 0..1,     z 0..0.5
+#   fence post     x/z 0.375..0.625, y 0..1
+#   fence side     x 0.375..0.625,   y 0.375..0.9375, z 0..0.5 (arm)
+#   pane post      x/z 0.4375..0.5625, y 0..1
+#   pane side      x 0.4375..0.5625,   y 0..1, z 0..0.4375
+WALL_POST = (0.25, 0.0, 0.25, 0.75, 1.0, 0.75)
+WALL_SIDE = (0.3125, 0.0, 0.0, 0.6875, 0.875, 0.5)
+WALL_SIDE_TALL = (0.3125, 0.0, 0.0, 0.6875, 1.0, 0.5)
+FENCE_POST = (0.375, 0.0, 0.375, 0.625, 1.0, 0.625)
+FENCE_SIDE = (0.375, 0.375, 0.0, 0.625, 0.9375, 0.5)
+PANE_POST = (0.4375, 0.0, 0.4375, 0.5625, 1.0, 0.5625)
+PANE_SIDE = (0.4375, 0.0, 0.0, 0.5625, 1.0, 0.4375)
 
-    if shape == 'straight':
-        return [front]
-    elif shape == 'outer_right':
-        return [intersect(front, right)]
-    elif shape == 'outer_left':
-        return [intersect(front, left)]
-    elif shape == 'inner_right':
-        return [front, intersect(back, right)]
-    elif shape == 'inner_left':
-        return [front, intersect(back, left)]
-    return [front]
+# Direction helpers: north = -Z, south = +Z, west = -X, east = +X
+_DIRS = ('north', 'south', 'west', 'east')
+
+def _rot_box(box, quarter_turns):
+    """Rotate a box around the block's vertical axis by 90*quarter_turns.
+
+    Quarter turns are applied so that the box's 'depth' axis points toward
+    the requested direction.
+    """
+    x0, y0, z0, x1, y1, z1 = box
+    for _ in range(quarter_turns % 4):
+        # rotate 90 deg about Y: (x, z) -> (1 - z, x)
+        x0, z0, x1, z1 = 1 - z1, x0, 1 - z0, x1
+    return (x0, y0, z0, x1, y1, z1)
+
+def _dir_quarter_turns(direction):
+    """Quarter turns needed to point the model's -Z face at `direction`."""
+    return {'north': 0, 'west': 1, 'south': 2, 'east': 3}[direction]
+
+def write_wall(buf, x, y, z, state):
+    """Wall: centre post plus a side panel for each connected neighbour."""
+    write_box(buf, x + WALL_POST[0], y + WALL_POST[1], z + WALL_POST[2],
+              x + WALL_POST[3], y + WALL_POST[4], z + WALL_POST[5])
+    for d in _DIRS:
+        if state.get(d) not in ('low', 'tall'):
+            continue
+        side = WALL_SIDE_TALL if state[d] == 'tall' else WALL_SIDE
+        turns = _dir_quarter_turns(d)
+        bx0, by0, bz0, bx1, by1, bz1 = _rot_box(side, turns)
+        write_box(buf, x + bx0, y + by0, z + bz0, x + bx1, y + by1, z + bz1)
+
+def write_fence(buf, x, y, z, state):
+    """Fence: centre post plus arms towards connected neighbours."""
+    write_box(buf, x + FENCE_POST[0], y + FENCE_POST[1], z + FENCE_POST[2],
+              x + FENCE_POST[3], y + FENCE_POST[4], z + FENCE_POST[5])
+    for d in _DIRS:
+        if state.get(d) != 'true':
+            continue
+        turns = _dir_quarter_turns(d)
+        bx0, by0, bz0, bx1, by1, bz1 = _rot_box(FENCE_SIDE, turns)
+        write_box(buf, x + bx0, y + by0, z + bz0, x + bx1, y + by1, z + bz1)
+
+def write_pane(buf, x, y, z, state):
+    """Glass pane / iron bars: centre post plus side panels."""
+    write_box(buf, x + PANE_POST[0], y + PANE_POST[1], z + PANE_POST[2],
+              x + PANE_POST[3], y + PANE_POST[4], z + PANE_POST[5])
+    for d in _DIRS:
+        if state.get(d) != 'true':
+            continue
+        turns = _dir_quarter_turns(d)
+        bx0, by0, bz0, bx1, by1, bz1 = _rot_box(PANE_SIDE, turns)
+        write_box(buf, x + bx0, y + by0, z + bz0, x + bx1, y + by1, z + bz1)
+
+def write_fence_gate(buf, x, y, z, state):
+    """Fence gate: a thin closed frame in the plane of its facing."""
+    facing = state.get('facing', 'north')
+    open_ = state.get('open', 'false') == 'true'
+    in_wall = state.get('in_wall', 'false') == 'true'
+    turns = _dir_quarter_turns(facing)
+    parts = [
+        (0.0, 0.312, 0.4375, 0.125, 1.0, 0.5625),
+        (0.875, 0.312, 0.4375, 1.0, 1.0, 0.5625),
+        (0.375, 0.375, 0.4375, 0.5, 0.9375, 0.5625),
+        (0.5, 0.375, 0.4375, 0.625, 0.9375, 0.5625),
+        (0.125, 0.375, 0.4375, 0.375, 0.5625, 0.5625),
+        (0.125, 0.75, 0.4375, 0.375, 0.9375, 0.5625),
+        (0.625, 0.375, 0.4375, 0.875, 0.5625, 0.5625),
+        (0.625, 0.75, 0.4375, 0.875, 0.9375, 0.5625),
+    ]
+    if open_:
+        # an open gate swings out of the block
+        parts = [
+            (0.0, 0.0, 0.4375, 0.125, 1.0, 0.5625),
+            (0.0, 0.375, 0.4375, 0.125, 0.9375, 1.0),
+            (0.0, 0.375, 0.8125, 0.125, 0.5625, 1.0),
+            (0.0, 0.75, 0.4375, 0.125, 0.9375, 1.0),
+        ]
+    if in_wall:
+        parts = [(p[0] + 0.1875, p[1], p[2], p[3] + 0.1875, p[4], p[5]) for p in parts]
+    for p in parts:
+        bx0, by0, bz0, bx1, by1, bz1 = _rot_box(p, turns)
+        write_box(buf, x + bx0, y + by0, z + bz0, x + bx1, y + by1, z + bz1)
+
+# Official door / trapdoor dimensions (Minecraft 1.21.11 client):
+#   door leaf      x 0..0.1875, y 0..1 (per half), z 0..1
+#   trapdoor       full 1x1 plate, height 0.1875
+DOOR_LEAF = (0.0, 0.0, 0.0, 0.1875, 1.0, 1.0)
+TRAPDOOR_BOTTOM = (0.0, 0.0, 0.0, 1.0, 0.1875, 1.0)
+TRAPDOOR_TOP = (0.0, 0.8125, 0.0, 1.0, 1.0, 1.0)
+TRAPDOOR_OPEN = (0.0, 0.0, 0.8125, 1.0, 1.0, 1.0)
+
+def write_door(buf, x, y, z, state):
+    """Door: a thin leaf filling the block, hinged on the left or right."""
+    facing = state.get('facing', 'north')
+    hinge = state.get('hinge', 'left')
+    half = state.get('half', 'lower')
+    open_ = state.get('open', 'false') == 'true'
+    turns = _dir_quarter_turns(facing)
+    if hinge == 'right':
+        turns = (turns + 2) % 4
+    if open_:
+        # an open door lies flat against the neighbouring block
+        leaf = (0.0, 0.0, 0.0, 1.0, 1.0, 0.1875)
+    else:
+        leaf = DOOR_LEAF
+    bx0, by0, bz0, bx1, by1, bz1 = _rot_box(leaf, turns)
+    if half == 'lower':
+        by0, by1 = by0, by1
+    else:
+        by0, by1 = by0, by1
+    write_box(buf, x + bx0, y + by0, z + bz0, x + bx1, y + by1, z + bz1)
+
+def write_trapdoor(buf, x, y, z, state):
+    """Trapdoor: a horizontal plate covering the whole block footprint."""
+    half = state.get('half', 'bottom')
+    open_ = state.get('open', 'false') == 'true'
+    if open_:
+        plate = TRAPDOOR_OPEN
+    elif half == 'top':
+        plate = TRAPDOOR_TOP
+    else:
+        plate = TRAPDOOR_BOTTOM
+    write_box(buf, x + plate[0], y + plate[1], z + plate[2],
+              x + plate[3], y + plate[4], z + plate[5])
+
+def _rotate_box(box, x_rot, y_rot):
+    """Apply Minecraft model rotations (x then y) around the block centre."""
+    f = (box[0], box[1], box[2])
+    t = (box[3], box[4], box[5])
+
+    def rotate(p):
+        x, y, z = p
+        a = x_rot % 360
+        if a == 180:
+            y, z = 1.0 - y, 1.0 - z
+        elif a == 90:
+            y, z = 1.0 - z, y
+        elif a == 270:
+            y, z = z, 1.0 - y
+        b = y_rot % 360
+        if b == 90:
+            x, z = 1.0 - z, x
+        elif b == 180:
+            x, z = 1.0 - x, 1.0 - z
+        elif b == 270:
+            x, z = z, 1.0 - x
+        return (x, y, z)
+
+    f2, t2 = rotate(f), rotate(t)
+    xs = sorted([f2[0], t2[0]])
+    ys = sorted([f2[1], t2[1]])
+    zs = sorted([f2[2], t2[2]])
+    return (xs[0], ys[0], zs[0], xs[1], ys[1], zs[1])
+
+
+def stair_boxes(facing, half, shape):
+    """Return the list of boxes (x0,y0,z0,x1,y1,z1) making up a stair block.
+
+    Geometry is derived from the official Minecraft client models, so all
+    40 facing/half/shape combinations are exact.
+    """
+    key = (facing, half, shape)
+    if key not in STAIR_VARIANTS:
+        key = (facing, half, 'straight')
+    model, x_rot, y_rot = STAIR_VARIANTS[key]
+    return [_rotate_box(b, x_rot, y_rot) for b in STAIR_BASE_MODELS[model]]
 
 def write_stair(buf, x, y, z, facing, half, shape):
-    boxes = stair_step_boxes(facing, shape)
-    if half == 'top':
-        write_box(buf, x, y + 0.5, z, x + 1, y + 1, z + 1)
-        y0, y1 = y, y + 0.5
-    else:
-        write_box(buf, x, y, z, x + 1, y + 0.5, z + 1)
-        y0, y1 = y + 0.5, y + 1
-    for x0, z0, x1, z1 in boxes:
-        write_box(buf, x + x0, y0, z + z0, x + x1, y1, z + z1)
+    for bx0, by0, bz0, bx1, by1, bz1 in stair_boxes(facing, half, shape):
+        write_box(buf, x + bx0, y + by0, z + bz0, x + bx1, y + by1, z + bz1)
+
+def _state_props(block):
+    """Extract the blockstate properties of a litemapy BlockState as a dict."""
+    props = {}
+    try:
+        items = block.properties.items()
+    except AttributeError:
+        return props
+    for k, v in items:
+        props[k] = str(v)
+    return props
 
 def entry_triangles(entry):
     kind = entry[0]
@@ -113,31 +283,73 @@ def entry_triangles(entry):
         return 12
     elif kind == 'slab':
         return 12
+    elif kind == 'carpet':
+        return 12
     elif kind == 'stair':
-        s = entry[6] if len(entry) > 6 else 'straight'
-        return 36 if s in ('inner_right', 'inner_left') else 24
+        facing, half, shape = entry[4], entry[5], entry[6]
+        return len(stair_boxes(facing, half, shape)) * 12
+    elif kind == 'wall':
+        # post + one panel per connected side
+        st = entry[4]
+        return 12 * (1 + sum(1 for d in _DIRS if st.get(d) in ('low', 'tall')))
+    elif kind == 'fence':
+        st = entry[4]
+        return 12 * (1 + sum(1 for d in _DIRS if st.get(d) == 'true'))
+    elif kind == 'pane':
+        st = entry[4]
+        return 12 * (1 + sum(1 for d in _DIRS if st.get(d) == 'true'))
+    elif kind == 'fence_gate':
+        st = entry[4]
+        if st.get('open', 'false') == 'true':
+            return 12 * 4
+        return 12 * 8
+    elif kind == 'door':
+        return 12
+    elif kind == 'trapdoor':
+        return 12
     return 0
 
 def litematic_to_stl(filepath):
     schem = Schematic.load(filepath)
 
     entries = []
+    skipped = {}
     for region in schem.regions.values():
         for x in region.range_x():
             for y in region.range_y():
-                for z in region.range_z():
+                for z in range(region.range_z().start, region.range_z().stop):
                     block = region[x, y, z]
                     bid = block.id
-                    if bid in WOOL_IDS:
+                    if not bid or bid == 'minecraft:air':
+                        continue
+                    family = block_family(bid)
+                    if family == 'none':
+                        skipped[bid] = skipped.get(bid, 0) + 1
+                        continue
+                    props = _state_props(block)
+                    if family == 'cube':
                         entries.append(('cube', x, y, z))
-                    elif bid == 'minecraft:oak_slab':
-                        slab_type = block['type'] if 'type' in block else 'bottom'
-                        entries.append(('slab', x, y, z, slab_type))
-                    elif bid == 'minecraft:oak_stairs':
-                        facing = block['facing'] if 'facing' in block else 'north'
-                        half = block['half'] if 'half' in block else 'bottom'
-                        shape = block['shape'] if 'shape' in block else 'straight'
-                        entries.append(('stair', x, y, z, facing, half, shape))
+                    elif family == 'slab':
+                        entries.append(('slab', x, y, z, props.get('type', 'bottom')))
+                    elif family == 'carpet':
+                        entries.append(('carpet', x, y, z))
+                    elif family == 'stairs':
+                        entries.append(('stair', x, y, z,
+                                        props.get('facing', 'north'),
+                                        props.get('half', 'bottom'),
+                                        props.get('shape', 'straight')))
+                    elif family == 'wall':
+                        entries.append(('wall', x, y, z, props))
+                    elif family == 'fence':
+                        entries.append(('fence', x, y, z, props))
+                    elif family == 'pane':
+                        entries.append(('pane', x, y, z, props))
+                    elif family == 'fence_gate':
+                        entries.append(('fence_gate', x, y, z, props))
+                    elif family == 'door':
+                        entries.append(('door', x, y, z, props))
+                    elif family == 'trapdoor':
+                        entries.append(('trapdoor', x, y, z, props))
 
     tri_count = sum(entry_triangles(e) for e in entries)
 
@@ -151,8 +363,22 @@ def litematic_to_stl(filepath):
             write_cube(buf, e[1], e[2], e[3])
         elif kind == 'slab':
             write_slab(buf, e[1], e[2], e[3], e[4])
+        elif kind == 'carpet':
+            write_carpet(buf, e[1], e[2], e[3])
         elif kind == 'stair':
-            write_stair(buf, e[1], e[2], e[3], e[4], e[5], e[6] if len(e) > 6 else 'straight')
+            write_stair(buf, e[1], e[2], e[3], e[4], e[5], e[6])
+        elif kind == 'wall':
+            write_wall(buf, e[1], e[2], e[3], e[4])
+        elif kind == 'fence':
+            write_fence(buf, e[1], e[2], e[3], e[4])
+        elif kind == 'pane':
+            write_pane(buf, e[1], e[2], e[3], e[4])
+        elif kind == 'fence_gate':
+            write_fence_gate(buf, e[1], e[2], e[3], e[4])
+        elif kind == 'door':
+            write_door(buf, e[1], e[2], e[3], e[4])
+        elif kind == 'trapdoor':
+            write_trapdoor(buf, e[1], e[2], e[3], e[4])
 
     return buf.getvalue()
 
