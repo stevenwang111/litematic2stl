@@ -6,6 +6,7 @@ per-face texture information.
 """
 import io
 import json
+import math
 import os
 import threading
 
@@ -122,33 +123,37 @@ def build_atlas(texture_refs, size=None):
     if not tiles:
         return None, {}
 
-    # shelf packing: rows of tiles, width limited to 2048
+    # Pack the tiles into a roughly square atlas. A single long row would
+    # leave the mipmap levels so small that neighbouring tiles bleed into
+    # each other, which shows up as diagonal streaks on the model.
     cell = tiles[0][1].size[0]
-    max_width = 2048
-    per_row = max(1, max_width // cell)
-
-    atlas_w = per_row * cell
-    rows = (len(tiles) + per_row - 1) // per_row
-    atlas_h = rows * cell
-    # round up to a power of two for better GPU behaviour
+    count = len(tiles)
+    cols = int(math.ceil(math.sqrt(count)))
+    rows = int(math.ceil(count / cols))
+    # round the dimensions up to a power of two for better GPU behaviour
     def pot(v):
         p = 1
         while p < v:
             p *= 2
         return p
-    atlas_w = pot(atlas_w)
-    atlas_h = pot(atlas_h)
+    atlas_w = pot(cols * cell)
+    atlas_h = pot(rows * cell)
 
     atlas = Image.new('RGBA', (atlas_w, atlas_h), (0, 0, 0, 0))
     rects = {}
     for i, (ref, img) in enumerate(tiles):
-        col = i % per_row
-        row = i // per_row
+        col = i % cols
+        row = i // cols
         x = col * cell
         y = row * cell
         atlas.paste(img, (x, y))
-        rects[ref] = (x / atlas_w, y / atlas_h,
-                      (x + cell) / atlas_w, (y + cell) / atlas_h)
+        # Return the rectangle in GL texture space (v grows upwards), which is
+        # what the front end samples with. The PNG stores rows top-down, so
+        # the vertical range has to be mirrored here.
+        rects[ref] = (x / atlas_w,
+                      1.0 - (y + cell) / atlas_h,
+                      (x + cell) / atlas_w,
+                      1.0 - y / atlas_h)
 
     out = io.BytesIO()
     atlas.save(out, format='PNG')

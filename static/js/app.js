@@ -156,7 +156,6 @@ function clearModel() {
   currentWireframe = null
   currentMaterials = []
   currentBlockColors = {}
-  currentFile = null
   currentStlData = null
   currentStlName = 'model.stl'
   placeholder.style.display = 'flex'
@@ -537,7 +536,9 @@ function updateAtlasUVs() {
     const rect = rects[mat.texture]
     if (!rect) continue
     const u = uvAttr.getX(i)
-    const v = uvAttr.getY(i)
+    // Minecraft measures V downwards from the top of the texture, while GL
+    // measures it upwards from the bottom, so the V has to be mirrored.
+    const v = 1 - uvAttr.getY(i)
     uvAttr.setXY(i, rect[0] + u * (rect[2] - rect[0]), rect[1] + v * (rect[3] - rect[1]))
   }
   uvAttr.needsUpdate = true
@@ -879,6 +880,8 @@ btnDownload3mf.addEventListener('click', async () => {
 fileInput.addEventListener('change', e => {
   const file = e.target.files[0]
   if (!file) return
+  // An opened STL has no litematic behind it, so 3MF export is not possible.
+  currentFile = null
   const reader = new FileReader()
   reader.onload = ev => {
     try {
@@ -902,6 +905,8 @@ wrap.addEventListener('drop', e => {
   const file = e.dataTransfer.files[0]
   if (!file) return
   if (file.name.toLowerCase().endsWith('.stl')) {
+    // An opened STL has no litematic behind it, so 3MF export is not possible.
+    currentFile = null
     const reader = new FileReader()
     reader.onload = ev => {
       try {
@@ -925,7 +930,10 @@ btnReset.addEventListener('click', () => {
   controls.update()
 })
 
-btnClear.addEventListener('click', clearModel)
+btnClear.addEventListener('click', () => {
+  currentFile = null
+  clearModel()
+})
 
 // ---------- 主题切换 ----------
 const btnTheme = document.getElementById('btnTheme')
@@ -1088,6 +1096,7 @@ window.__l2s = {
   get scene() { return scene },
   get camera() { return camera },
   get renderer() { return renderer },
+  get controls() { return controls },
   get grid() { return gridHelper },
   get ground() { return ground },
   get mesh() { return currentMesh },
