@@ -5,11 +5,13 @@
 ## 功能特性
 
 - **转换** `.litematic` 文件为二进制 `.stl` 格式
-- **预览** 在交互式 3D 查看器中预览 STL 模型（旋转 / 缩放 / 平移）
-- **下载** 直接下载转换后的 STL 文件
+- **预览** 在交互式 3D 查看器中预览模型（旋转 / 缩放 / 平移）
+- **三种显示模式** – 纯色 / 方块色（一种方块一种颜色）/ MC 贴图（还原游戏内材质）
+- **彩色导出** – 导出带颜色的 `.3mf` 文件（3D 打印彩色打印的事实标准）
+- **渲染设置面板** – 材质粗糙度、金属度、曝光、环境光 / 主光 / 补光 / 轮廓光强度、阴影、网格、地面、线框，全部实时可调
+- **Minecraft 资源自动识别** – 指定 `.minecraft` 目录或客户端 jar，自动识别材质包与贴图
 - **主题配色** – 查看器支持深色与浅色模式
-- **光照模式** – 在点光源和环境光之间切换
-- **模型信息** – 面数、顶点数、包围盒尺寸及估算体积
+- **模型信息** – 面数、顶点数、包围盒尺寸、材质数
 - **拖放支持** – 直接将 `.stl` 文件拖入查看器
 - **打开已有 STL 文件** – 加载并查看任意 `.stl` 文件
 
@@ -48,20 +50,28 @@
 
 ### 关于颜色
 
-STL 格式本身只存储几何数据，不携带颜色。前端查看器提供整体换色的色板；
-`server.py` 中的 `WOOL_COLORS` 映射保留了羊毛的游戏内 RGB 值，供后续扩展（如写入
-带颜色的 OBJ / 3MF）使用。
+STL 格式本身只存储几何数据，不携带颜色。**3MF** 格式支持每个三角面绑定颜色材质，
+因此彩色导出走 3MF：
+
+- **MC 贴图模式** – 从 Minecraft 客户端 jar / 材质包运行时提取原版贴图，
+  按官方模型的逐面 UV 还原游戏内外观。运行时动态提取，仓库本身不携带任何贴图。
+- **方块色模式** – 每种方块取其贴图的平均色（被 biome 染色的方块如草地、树叶，
+  使用代表性 tint 颜色而非灰度贴图的平均值）。
+- **纯色模式** – 整个模型使用同一种颜色。
+
+贴图分辨率默认缩放到 16×16，可在设置面板切换为不缩放（使用原始分辨率）。
 
 ## 环境要求
 
 - Python 3.8+
 - Flask
 - litemapy
+- Pillow（贴图处理，可选安装）
 
 ## 安装
 
 ```bash
-pip install flask litemapy
+pip install flask litemapy pillow
 ```
 
 ## 使用方法
@@ -72,34 +82,80 @@ python server.py
 
 打开浏览器并访问 `http://localhost:8080`。
 
-- 点击 **上传 Litematic** 选择 `.litematic` 文件 – 文件将被转换为 STL 并显示在查看器中。
+- 点击 **上传 Litematic** 选择 `.litematic` 文件 – 文件将被转换并在查看器中显示。
 - 点击 **打开 STL** 加载已有 `.stl` 文件进行预览。
-- 点击 **下载 STL** 保存转换后的文件。
+- 点击 **下载 STL** / **下载 3MF** 保存转换后的文件。
+- 点击 **渲染设置** 打开设置面板，切换显示模式并调整光照与材质参数。
 - 将 `.stl` 文件直接拖放到画布上。
+
+### 配置 Minecraft 资源
+
+在设置面板的 **Minecraft 资源** 区域填入 `.minecraft` 目录（如 `D:\minecraft\.minecraft`）
+或直接指定客户端 jar 路径，然后点击 **保存**。配置写入项目根目录的 `config.ini` 供下次复用。
+
+设置面板会自动列出该目录下的材质包供选择，贴图分辨率可选 16×16 / 32×32 / 不缩放。
+
+### 导出单位
+
+STL 与 3MF 都按 **毫米** 输出，`config.ini` 中的 `export.unit_mm`（设置面板「每方块毫米数」）
+控制 1 个 Minecraft 方块对应多少毫米，默认 10mm（即 1:1 现实比例）。
 
 ### API 接口
 
 **POST** `/convert` – 上传 `.litematic` 文件并返回二进制 `.stl` 响应。
 
 - 请求：`multipart/form-data`，字段名为 `file`
-- 响应：`application/octet-stream`（二进制 STL）
+- 响应：`application/octet-stream`（二进制 STL，单位毫米）
+
+**POST** `/api/mesh` – 上传 `.litematic` 文件并返回带材质与 UV 的网格 zip。
+
+- 请求：`multipart/form-data`，字段名为 `file`
+- 响应：`application/zip`，内含 `mesh.bin`（顶点/法线/UV/面索引）与 `atlas.png`（贴图图集）
+
+**POST** `/api/export/3mf` – 上传 `.litematic` 文件并返回彩色 `.3mf` 文件。
+
+- 请求：`multipart/form-data`，字段名为 `file`
+- 响应：`application/octet-stream`（3MF，单位毫米，含逐面颜色材质）
+
+**GET** `/api/config` – 读取当前配置（`config.ini`）。
+
+**POST** `/api/config` – 写入配置，JSON body 形如：
+
+```json
+{
+  "minecraft": { "path": "D:/minecraft/.minecraft", "resourcepack": "", "texture_size": "16" },
+  "export": { "unit_mm": "10" }
+}
+```
 
 ## 项目结构
 
 ```
-litematica-to-stl/
-├── server.py              # Flask 后端 – Litematica → STL 转换
+litematic2stl/
+├── server.py              # Flask 后端 – 路由与 STL 转换
+├── config_store.py        # config.ini 读写
+├── render_service.py      # 贴图图集、带材质网格构建、3MF 导出
+├── mc_textures.py         # Minecraft 模型/贴图解析器（jar + 材质包）
+├── model_geometry.py      # 官方模型 → 逐面几何 + UV
+├── mesh_builder.py        # 网格二进制编码
+├── threemf.py             # 3MF 彩色导出
+├── block_geometry.py      # 方块 ID → 几何类别
+├── stairs_geometry.py     # 楼梯模型与旋转参数
 ├── static/
 │   ├── index.html         # 3D 查看器 UI
+│   ├── css/style.css
 │   └── js/
-│       └── app.js         # Three.js 查看器应用
-└── README.md
+│       ├── app.js         # Three.js 查看器应用
+│       └── i18n.js        # 中英文案
+└── config.ini             # 运行时配置（自动生成）
 ```
 
 ## 待办事项
-- [ ] 修复光照与阴影问题
+- [x] 修复光照与阴影问题（开放完整渲染设置面板）
 - [x] 支持更多方块（现覆盖约 98% 的常见建筑方块）
 - [x] 修复体积计算问题（修正了立方体顶面法向绕序，体积偏差由 -67% 降至 0）
+- [x] 彩色渲染与彩色导出（MC 贴图 / 方块色 / 纯色三种模式，3MF 彩色导出）
+- [ ] 贴图打包进导出文件（3MF 支持内嵌贴图，目前为纯色材质）
 
 ## Credits
 

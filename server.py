@@ -1,11 +1,14 @@
 import os
 import io
+import json
 import struct
 import tempfile
-from flask import Flask, request, send_file
+from flask import Flask, request, send_file, jsonify, make_response
 from litemapy import Schematic
 from stairs_geometry import STAIR_BASE_MODELS, STAIR_VARIANTS
 from block_geometry import block_family
+import config_store
+import render_service
 
 app = Flask(__name__, static_folder='static')
 
@@ -30,12 +33,26 @@ WOOL_COLORS = {
 
 WOOL_IDS = set(WOOL_COLORS.keys())
 
+# Millimetres per Minecraft block. STL carries no unit field, so slicers
+# interpret the coordinates as millimetres; scaling here makes the printed
+# model come out at real-world size.
+UNIT_SCALE = 1.0
+
+def set_unit_scale(value):
+    """Set the millimetres-per-block factor used when writing STL."""
+    global UNIT_SCALE
+    try:
+        UNIT_SCALE = max(float(value), 0.001)
+    except (TypeError, ValueError):
+        UNIT_SCALE = 1.0
+    return UNIT_SCALE
+
 def write_triangle(buf, normal, v0, v1, v2):
     for f in normal:
         buf.write(struct.pack('<f', float(f)))
+    s = UNIT_SCALE
     for v in (v0, v1, v2):
-        for f in v:
-            buf.write(struct.pack('<f', float(f)))
+        buf.write(struct.pack('<3f', float(v[0]) * s, float(v[1]) * s, float(v[2]) * s))
     buf.write(struct.pack('<H', 0))
 
 def write_box(buf, x0, y0, z0, x1, y1, z1):
@@ -267,14 +284,21 @@ def write_stair(buf, x, y, z, facing, half, shape):
         write_box(buf, x + bx0, y + by0, z + bz0, x + bx1, y + by1, z + bz1)
 
 def _state_props(block):
-    """Extract the blockstate properties of a litemapy BlockState as a dict."""
+    """Extract the blockstate properties of a litemapy BlockState as a dict.
+
+    litemapy exposes `properties` as a *method* returning dict_items, so it
+    has to be called before iterating.
+    """
     props = {}
     try:
-        items = block.properties.items()
-    except AttributeError:
+        items = block.properties()
+    except (AttributeError, TypeError):
         return props
-    for k, v in items:
-        props[k] = str(v)
+    try:
+        for k, v in items:
+            props[k] = str(v)
+    except (TypeError, ValueError):
+        return {}
     return props
 
 def entry_triangles(entry):
@@ -386,6 +410,134 @@ def litematic_to_stl(filepath):
 def index():
     return app.send_static_file('index.html')
 
+@app.route('/api/config', methods=['GET'])
+def api_config_get():
+    cfg = config_store.load_config()
+    cfg['status'] = render_service.resolver_status()
+    return jsonify(cfg)
+
+@app.route('/api/config', methods=['POST'])
+def api_config_set():
+    data = request.get_json(silent=True) or {}
+    values = {}
+    for section in ('minecraft', 'render', 'export'):
+        if isinstance(data.get(section), dict):
+            values[section] = data[section]
+    cfg = config_store.save_config(values)
+    cfg['status'] = render_service.resolver_status()
+    return jsonify(cfg)
+
+@app.route('/api/atlas', methods=['POST'])
+def api_atlas():
+    """Return a texture atlas PNG for the given texture references."""
+    data = request.get_json(silent=True) or {}
+    refs = data.get('textures') or []
+    size = data.get('size')
+    if size is not None:
+        try:
+            size = int(size)
+        except (TypeError, ValueError):
+            size = None
+    png, rects = render_service.build_atlas(refs, size)
+    if png is None:
+        return jsonify({'error': 'no textures'}), 404
+    resp = jsonify({
+        'rects': {k: list(v) for k, v in rects.items()},
+        'width': 0,
+    })
+    resp.headers['X-Atlas-Rects'] = ''
+    return _atlas_response(png, rects)
+
+def _atlas_response(png, rects):
+    """Atlas PNG plus its rect map, delivered as one multipart-ish payload."""
+    resp = make_response(png)
+    resp.mimetype = 'image/png'
+    resp.headers['X-Atlas-Rects'] = json.dumps(
+        {k: list(v) for k, v in rects.items()}, separators=(',', ':'))
+    return resp
+
+@app.route('/api/mesh', methods=['POST'])
+def api_mesh():
+    """Convert a schematic into a textured mesh blob."""
+    if 'file' not in request.files:
+        return 'No file uploaded', 400
+    file = request.files['file']
+    if file.filename == '':
+        return 'No file selected', 400
+
+    if render_service.get_resolver() is None:
+        return jsonify({'error': 'minecraft_not_configured'}), 503
+
+    temp_path = os.path.join(tempfile.gettempdir(), 'litematic_mesh_' + file.filename)
+    file.save(temp_path)
+    try:
+        result = render_service.build_colored_mesh(temp_path)
+        if result is None:
+            return jsonify({'error': 'conversion_failed'}), 500
+        positions, normals, uvs, faces, materials = result
+    finally:
+        os.remove(temp_path)
+
+    refs = [m['texture'] for m in materials if m.get('texture')]
+    png, rects = render_service.build_atlas(refs)
+    for m in materials:
+        if m.get('texture') in rects:
+            m['uv'] = list(rects[m['texture']])
+
+    header = {
+        'vertexCount': len(positions) // 3,
+        'triangleCount': len(faces),
+        'materials': materials,
+        'atlas': 'atlas.png' if png else None,
+    }
+    head = json.dumps(header, ensure_ascii=False).encode('utf-8')
+    body = io.BytesIO()
+    body.write(b'L2SM')
+    body.write(struct.pack('<I', len(head)))
+    body.write(head)
+    body.write(struct.pack('<%df' % len(positions), *positions))
+    body.write(struct.pack('<%df' % len(normals), *normals))
+    body.write(struct.pack('<%df' % len(uvs), *uvs))
+    body.write(struct.pack('<%dI' % len(faces), *faces))
+    mesh_bytes = body.getvalue()
+
+    if png is None:
+        return send_file(io.BytesIO(mesh_bytes), mimetype='application/octet-stream')
+
+    # pack the mesh and the atlas into a zip so the client gets both at once
+    import zipfile
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('mesh.bin', mesh_bytes)
+        z.writestr('atlas.png', png)
+    return send_file(io.BytesIO(zip_buf.getvalue()), mimetype='application/zip')
+
+@app.route('/api/export/3mf', methods=['POST'])
+def api_export_3mf():
+    if 'file' not in request.files:
+        return 'No file uploaded', 400
+    file = request.files['file']
+    if file.filename == '':
+        return 'No file selected', 400
+    if render_service.get_resolver() is None:
+        return jsonify({'error': 'minecraft_not_configured'}), 503
+
+    temp_path = os.path.join(tempfile.gettempdir(), 'litematic_3mf_' + file.filename)
+    file.save(temp_path)
+    try:
+        data = render_service.export_3mf(temp_path)
+    finally:
+        os.remove(temp_path)
+    if data is None:
+        return jsonify({'error': 'conversion_failed'}), 500
+
+    return send_file(
+        io.BytesIO(data),
+        mimetype='application/vnd.ms-package.3dmanufacturing-3dmodel+xml',
+        as_attachment=True,
+        download_name=os.path.splitext(file.filename)[0] + '.3mf'
+    )
+
 @app.route('/convert', methods=['POST'])
 def convert():
     if 'file' not in request.files:
@@ -399,6 +551,7 @@ def convert():
     file.save(temp_path)
 
     try:
+        set_unit_scale(config_store.unit_mm())
         stl_data = litematic_to_stl(temp_path)
         return send_file(
             io.BytesIO(stl_data),

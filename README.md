@@ -5,11 +5,13 @@ Convert Minecraft Litematica schematics to 3D-printable STL files with a live 3D
 ## Features
 
 - **Convert** `.litematic` files to binary `.stl` format
-- **Preview** STL models in an interactive 3D viewer (rotate / zoom / pan)
-- **Download** the converted STL directly
-- **Color theming** – dark & light mode for the viewer
-- **Lighting modes** – switch between point light and ambient light
-- **Model info** – face count, vertex count, bounding box size, and estimated volume
+- **Preview** models in an interactive 3D viewer (rotate / zoom / pan)
+- **Three display modes** – solid / block colour (one colour per block type) / MC textures (original in-game materials)
+- **Coloured export** – export `.3mf` files with per-face colour materials (the de-facto standard for colour 3D printing)
+- **Render settings panel** – roughness, metalness, exposure, ambient / key / fill / rim light intensity, shadows, grid, ground and wireframe, all live-adjustable
+- **Automatic Minecraft resource detection** – point at a `.minecraft` folder or a client jar and the resource packs and textures are picked up automatically
+- **Colour theming** – dark & light mode for the viewer
+- **Model info** – face count, vertex count, bounding box size, material count
 - **Drag-and-drop** support for `.stl` files directly into the viewer
 - **Open existing STL files** – load and inspect any `.stl` file
 
@@ -52,21 +54,31 @@ Both are auto-generated from the official Minecraft 1.21.11 client jar.
 
 ### About Colors
 
-The STL format stores geometry only and carries no color. The viewer offers a
-palette to recolor the whole model. `WOOL_COLORS` in `server.py` keeps the
-in-game RGB values of all 16 wool colors for future use (e.g. writing colored
-OBJ / 3MF).
+The STL format stores geometry only and carries no color, so coloured export goes
+through **3MF**, which supports per-triangle colour materials:
+
+- **MC texture mode** – original textures are extracted at runtime from the Minecraft
+  client jar / resource packs, and the official per-face UVs reproduce the in-game
+  look exactly. Nothing is bundled with the repository; everything is read on demand.
+- **Block colour mode** – each block type gets the average colour of its texture
+  (biome-tinted blocks such as grass and leaves use a representative tint rather
+  than the average of their greyscale mask).
+- **Solid mode** – the whole model uses a single colour.
+
+Texture resolution defaults to 16×16; the settings panel also offers 32×32 and
+"no scaling" (keep the original resolution).
 
 ## Requirements
 
 - Python 3.8+
 - Flask
 - litemapy
+- Pillow (texture handling, optional)
 
 ## Installation
 
 ```bash
-pip install flask litemapy
+pip install flask litemapy pillow
 ```
 
 ## Usage
@@ -77,34 +89,84 @@ python server.py
 
 Open your browser and navigate to `http://localhost:8080`.
 
-- Click **Upload Litematic** to select a `.litematic` file – it will be converted to STL and displayed in the viewer.
+- Click **Upload Litematic** to select a `.litematic` file – it will be converted and displayed in the viewer.
 - Click **Open STL** to load an existing `.stl` file for preview.
-- Click **Download STL** to save the converted file.
+- Click **Download STL** / **Download 3MF** to save the converted file.
+- Click **Render settings** to open the settings panel, switch display modes and tune lighting and material parameters.
 - Drag and drop `.stl` files directly onto the canvas.
 
-### API Endpoint
+### Configuring Minecraft Resources
+
+In the **Minecraft resources** section of the settings panel, enter your
+`.minecraft` folder (e.g. `D:\minecraft\.minecraft`) or the path to a client
+jar, then click **Save**. The configuration is written to `config.ini` in the
+project root so it can be reused next time.
+
+The panel lists the resource packs found in that folder and lets you choose the
+texture resolution (16×16 / 32×32 / no scaling).
+
+### Export Units
+
+Both STL and 3MF are written in **millimetres**. `export.unit_mm` in
+`config.ini` ("mm per block" in the settings panel) controls how many
+millimetres one Minecraft block maps to; the default is 10 mm (1:1 real scale).
+
+### API Endpoints
 
 **POST** `/convert` – Upload a `.litematic` file and receive a binary `.stl` response.
 
 - Request: `multipart/form-data` with field name `file`
-- Response: `application/octet-stream` (binary STL)
+- Response: `application/octet-stream` (binary STL, millimetres)
+
+**POST** `/api/mesh` – Upload a `.litematic` file and receive a zipped textured mesh.
+
+- Request: `multipart/form-data` with field name `file`
+- Response: `application/zip` containing `mesh.bin` (positions / normals / UVs / face indices) and `atlas.png`
+
+**POST** `/api/export/3mf` – Upload a `.litematic` file and receive a coloured `.3mf`.
+
+- Request: `multipart/form-data` with field name `file`
+- Response: `application/octet-stream` (3MF, millimetres, per-face colour materials)
+
+**GET** `/api/config` – Read the current configuration (`config.ini`).
+
+**POST** `/api/config` – Write the configuration, JSON body:
+
+```json
+{
+  "minecraft": { "path": "D:/minecraft/.minecraft", "resourcepack": "", "texture_size": "16" },
+  "export": { "unit_mm": "10" }
+}
+```
 
 ## Project Structure
 
 ```
-litematica-to-stl/
-├── server.py              # Flask backend – Litematica → STL conversion
+litematic2stl/
+├── server.py              # Flask backend – routes and STL conversion
+├── config_store.py        # config.ini reader/writer
+├── render_service.py      # texture atlas, textured mesh builder, 3MF export
+├── mc_textures.py         # Minecraft model/texture resolver (jar + resource packs)
+├── model_geometry.py      # official models → per-face geometry + UVs
+├── mesh_builder.py        # mesh binary encoding
+├── threemf.py             # coloured 3MF writer
+├── block_geometry.py      # block id → geometry family
+├── stairs_geometry.py     # stair models and rotation parameters
 ├── static/
 │   ├── index.html         # 3D viewer UI
+│   ├── css/style.css
 │   └── js/
-│       └── app.js         # Three.js viewer application
-└── README.md
+│       ├── app.js         # Three.js viewer application
+│       └── i18n.js        # Chinese / English strings
+└── config.ini             # runtime configuration (generated)
 ```
 
 ## TODO
-- [ ] Fix the light and shadow issues
+- [x] Fix the light and shadow issues (full render settings panel exposed)
 - [x] Support more blocks (now covers ~98% of common building blocks)
 - [x] Fix volume calculating issues (fixed the cube top-face winding; volume error went from -67% to 0)
+- [x] Coloured rendering and coloured export (MC texture / block colour / solid modes, coloured 3MF export)
+- [ ] Embed the textures in the exported file (3MF supports it; currently colour-only materials)
 
 ## Credits
 
