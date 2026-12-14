@@ -234,11 +234,16 @@ def texture_color(texture_ref, resolver=None):
 # schematic -> textured mesh
 # --------------------------------------------------------------------------
 
-def build_colored_mesh(filepath, resolver=None):
+def build_colored_mesh(filepath, resolver=None, with_support=False):
     """Convert a schematic into (positions, normals, uvs, faces, materials).
 
     `materials` is a list of dicts: {name, color, texture, uv}.
     `faces` holds one material index per triangle.
+
+    With ``with_support=True`` a sixth element is returned,
+    ``{'floating': [...], 'overhang': [...]}`` holding the block coordinates
+    The occupancy set is collected in the same pass so the schematic only has to
+    be walked once.
     """
     from litemapy import Schematic
     from block_geometry import block_family
@@ -255,6 +260,7 @@ def build_colored_mesh(filepath, resolver=None):
     faces = []
     materials = []
     mat_index = {}
+    occupied = set()
 
     def material_for(texture_ref):
         if texture_ref in mat_index:
@@ -290,6 +296,8 @@ def build_colored_mesh(filepath, resolver=None):
                     if not geo.entries:
                         continue
 
+                    occupied.add((x, y, z))
+
                     for quad, face_name, normal, uv_quad, tex_ref in geo.entries:
                         mi = material_for(tex_ref)
                         # two triangles per quad
@@ -300,6 +308,12 @@ def build_colored_mesh(filepath, resolver=None):
                                 normals.extend(normal)
                                 uvs.extend(uv_quad[k])
                             faces.append(mi)
+
+    if with_support:
+        from support_check import analyze
+        floating, overhang = analyze(occupied)
+        return (positions, normals, uvs, faces, materials,
+                {'floating': floating, 'overhang': overhang})
 
     return positions, normals, uvs, faces, materials
 

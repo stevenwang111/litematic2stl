@@ -471,10 +471,10 @@ def api_mesh():
     temp_path = os.path.join(tempfile.gettempdir(), 'litematic_mesh_' + file.filename)
     file.save(temp_path)
     try:
-        result = render_service.build_colored_mesh(temp_path)
+        result = render_service.build_colored_mesh(temp_path, with_support=True)
         if result is None:
             return jsonify({'error': 'conversion_failed'}), 500
-        positions, normals, uvs, faces, materials = result
+        positions, normals, uvs, faces, materials, support = result
     finally:
         os.remove(temp_path)
 
@@ -484,11 +484,14 @@ def api_mesh():
         if m.get('texture') in rects:
             m['uv'] = list(rects[m['texture']])
 
+    floating = support.get('floating') or []
+    overhang = support.get('overhang') or []
     header = {
         'vertexCount': len(positions) // 3,
         'triangleCount': len(faces),
         'materials': materials,
         'atlas': 'atlas.png' if png else None,
+        'support': {'floating': len(floating), 'overhang': len(overhang)},
     }
     head = json.dumps(header, ensure_ascii=False).encode('utf-8')
     body = io.BytesIO()
@@ -499,6 +502,14 @@ def api_mesh():
     body.write(struct.pack('<%df' % len(normals), *normals))
     body.write(struct.pack('<%df' % len(uvs), *uvs))
     body.write(struct.pack('<%dI' % len(faces), *faces))
+    # support flags: one <4i> per block, (x, y, z, kind), kind 0 = floating,
+    # 1 = overhang.  Sent as binary so a schematic with thousands of problem
+    # blocks does not bloat the JSON header.
+    issues = [(x, y, z, 0) for x, y, z in floating]
+    issues += [(x, y, z, 1) for x, y, z in overhang]
+    body.write(struct.pack('<I', len(issues)))
+    for x, y, z, kind in issues:
+        body.write(struct.pack('<4i', x, y, z, kind))
     mesh_bytes = body.getvalue()
 
     if png is None:

@@ -15,6 +15,10 @@ const modelSize = document.getElementById('modelSize')
 const modelVolume = document.getElementById('modelVolume')
 const matCount = document.getElementById('matCount')
 const matInfoItem = document.getElementById('matInfoItem')
+const supportCount = document.getElementById('supportCount')
+const supportInfoItem = document.getElementById('supportInfoItem')
+const supportSummary = document.getElementById('supportSummary')
+const printSizeText = document.getElementById('printSizeText')
 const loadingOverlay = document.getElementById('loadingOverlay')
 
 initI18n()
@@ -121,6 +125,7 @@ const DEFAULT_SETTINGS = {
   grid: true,
   ground: true,
   wireframe: false,
+  support: true,
   bgColor: '#111827',
 }
 
@@ -131,10 +136,13 @@ let currentMesh = null
 let currentColor = '#ffffff'
 let currentMaterial = null
 let currentWireframe = null
+let currentSupport = null     // floating / overhang highlight group
 let currentAtlasTexture = null
 let currentMaterials = []      // backend material list
 let currentBlockColors = {}    // texture name -> {r,g,b}
 let currentFile = null         // the File object of the loaded litematic
+let modelBlockSize = null      // model size in blocks, for the mm readout
+let unitMm = 10                // export scale: millimetres per block
 
 function clearModel() {
   if (currentMesh) {
@@ -154,10 +162,12 @@ function clearModel() {
   }
   currentMaterial = null
   currentWireframe = null
+  currentSupport = null
   currentMaterials = []
   currentBlockColors = {}
   currentStlData = null
   currentStlName = 'model.stl'
+  modelBlockSize = null
   placeholder.style.display = 'flex'
   fileName.textContent = '-'
   faceCount.textContent = '0'
@@ -165,6 +175,9 @@ function clearModel() {
   modelSize.textContent = '-'
   modelVolume.textContent = '-'
   matInfoItem.style.display = 'none'
+  if (supportInfoItem) supportInfoItem.style.display = 'none'
+  if (supportSummary) supportSummary.textContent = '-'
+  if (printSizeText) printSizeText.textContent = '-'
   // reset the ground/grid to the origin
   gridHelper.position.y = 0
   ground.position.y = -0.005
@@ -291,7 +304,7 @@ function loadSTL(buffer, name) {
 // ---------- textured / coloured mesh ----------
 function loadMesh(zipBuffer, name) {
   // The server returns a zip with mesh.bin and atlas.png
-  return JSZipLoad(zipBuffer).then(({ mesh, atlas, rects }) => {
+  return JSZipLoad(zipBuffer).then(({ mesh, atlas, rects, issues }) => {
     const header = mesh.header
     const geometry = new THREE.BufferGeometry()
 
@@ -302,6 +315,8 @@ function loadMesh(zipBuffer, name) {
 
     const bb = geometry.boundingBox
     const size = bb.max.clone().sub(bb.min)
+    // block-space bounds are needed to map the support flags onto the world
+    const bb0 = bb.clone()
     const placed = placeModel(geometry)
 
     const material = new THREE.MeshStandardMaterial({
@@ -323,6 +338,12 @@ function loadMesh(zipBuffer, name) {
     currentMesh.userData.atlasRects = rects || {}
     scene.add(currentMesh)
     currentMaterial = material
+
+    // highlights for blocks with nothing underneath
+    currentSupport = buildSupportOverlay(issues, bb0, placed.scale)
+    currentSupport.visible = settings.support
+    currentMesh.add(currentSupport)
+    updateSupportSummary(issues)
 
     currentMaterials = header.materials || []
     currentBlockColors = {}
@@ -356,6 +377,8 @@ function loadMesh(zipBuffer, name) {
     modelVolume.textContent = '-'
     matCount.textContent = currentMaterials.length
     matInfoItem.style.display = ''
+    modelBlockSize = { x: size.x, y: size.y, z: size.z }
+    updatePrintSize()
 
     frameCamera(placed)
     applyMaterialSettings()
@@ -379,7 +402,7 @@ async function JSZipLoad(buffer) {
   for (const m of (mesh.header.materials || [])) {
     if (m.uv && m.texture) rects[m.texture] = m.uv
   }
-  return { mesh, atlas, rects }
+  return { mesh, atlas, rects, issues: mesh.issues || [] }
 }
 
 async function readZipEntries(bytes) {
@@ -458,11 +481,175 @@ function parseMesh(bytes) {
   for (let i = 0; i < header.triangleCount; i++) {
     faces[i] = view.getUint32(off + i * 4, true)
   }
-  return { header, positions, normals, uvs, faces }
+  off += header.triangleCount * 4
+
+  // Optional trailing section: (x, y, z, kind) per problematic block, 4 int32
+  // each. Older servers stop right after the faces, so bail out gracefully.
+  const issues = []
+  if (off + 4 <= bytes.byteLength) {
+    const n = view.getUint32(off, true)
+    off += 4
+    if (off + n * 16 <= bytes.byteLength) {
+      for (let i = 0; i < n; i++) {
+        issues.push([
+          view.getInt32(off, true),
+          view.getInt32(off + 4, true),
+          view.getInt32(off + 8, true),
+          view.getInt32(off + 12, true),
+        ])
+        off += 16
+      }
+    }
+  }
+  return { header, positions, normals, uvs, faces, issues }
 }
 
-function blobToImage(bytes) {
-  return new Promise((resolve, reject) => {
+// ---------- 支撑检查高亮 ----------
+// Blocks the backend flagged are drawn with depthTest off so they stay visible
+// through the model.  Overhangs only get their exposed underside quad (that is
+// the surface the printer has to support), floating islands get the whole box.
+const SUPPORT_COLORS = { 0: 0xff3b30, 1: 0xffa726 }
+
+function buildSupportGeometry(cells, cx, cz, minY, scale, wholeBox) {
+  // Return {faces, edges} BufferGeometries in model space.
+  const facePos = []
+  const edgePos = []
+  // local corners of one block, in block units
+  const x0 = (x) => (x - cx) * scale
+  const x1 = (x) => (x + 1 - cx) * scale
+  const y0 = (y) => (y - minY) * scale
+  const y1 = (y) => (y + 1 - minY) * scale
+  const z0 = (z) => (z - cz) * scale
+  const z1 = (z) => (z + 1 - cz) * scale
+
+  for (const [x, y, z] of cells) {
+    // bottom face, slightly lifted so it does not fight with the model below
+    const by = y0(y) + scale * 0.004
+    const quad = [
+      [x0(x), by, z0(z)], [x1(x), by, z0(z)],
+      [x1(x), by, z1(z)], [x0(x), by, z1(z)],
+    ]
+    const tri = (a, b, c) => facePos.push(...a, ...b, ...c)
+    tri(quad[0], quad[1], quad[2])
+    tri(quad[0], quad[2], quad[3])
+    for (let i = 0; i < 4; i++) {
+      edgePos.push(...quad[i], ...quad[(i + 1) % 4])
+    }
+
+    if (wholeBox) {
+      const ring = [
+        [x0(x), z0(z)], [x1(x), z0(z)], [x1(x), z1(z)], [x0(x), z1(z)],
+      ]
+      const yb = y0(y)
+      const yt = y1(y)
+      for (const [px, pz] of ring) {
+        edgePos.push(px, yb, pz, px, yt, pz)          // verticals
+      }
+      for (let i = 0; i < 4; i++) {
+        const a = ring[i]
+        const b = ring[(i + 1) % 4]
+        edgePos.push(a[0], yt, a[1], b[0], yt, b[1])  // top ring
+      }
+      // vertical sides, so the island reads as a solid block
+      for (let i = 0; i < 4; i++) {
+        const a = ring[i]
+        const b = ring[(i + 1) % 4]
+        tri([a[0], yb, a[1]], [b[0], yb, b[1]], [b[0], yt, b[1]])
+        tri([a[0], yb, a[1]], [b[0], yt, b[1]], [a[0], yt, a[1]])
+      }
+      tri([x0(x), yt, z0(z)], [x1(x), yt, z0(z)], [x1(x), yt, z1(z)])
+      tri([x0(x), yt, z0(z)], [x1(x), yt, z1(z)], [x0(x), yt, z1(z)])
+    }
+  }
+
+  const faces = new THREE.BufferGeometry()
+  faces.setAttribute('position', new THREE.Float32BufferAttribute(facePos, 3))
+  faces.computeVertexNormals()
+
+  const edges = new THREE.BufferGeometry()
+  edges.setAttribute('position', new THREE.Float32BufferAttribute(edgePos, 3))
+  return { faces, edges }
+}
+
+function buildSupportOverlay(issues, bb0, scale) {
+  const group = new THREE.Group()
+  group.name = 'supportHighlight'
+  if (!issues || !issues.length) return group
+
+  // block coords -> world: the mesh was built from (block + local vertex), then
+  // scaled by `scale` around the model centre and dropped onto y = 0.
+  const cx = (bb0.min.x + bb0.max.x) / 2
+  const cz = (bb0.min.z + bb0.max.z) / 2
+  const minY = bb0.min.y
+
+  const buckets = { 0: [], 1: [] }
+  for (const [x, y, z, kind] of issues) {
+    buckets[kind === 0 ? 0 : 1].push([x, y, z])
+  }
+
+  for (const kind of [0, 1]) {
+    const cells = buckets[kind]
+    if (!cells.length) continue
+    const color = SUPPORT_COLORS[kind]
+    const floating = kind === 0
+    const { faces, edges } = buildSupportGeometry(cells, cx, cz, minY, scale, floating)
+
+    const fill = new THREE.Mesh(faces, new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: floating ? 0.35 : 0.5,
+      depthTest: false,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    }))
+    const lines = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({
+      color,
+      transparent: true,
+      opacity: floating ? 1.0 : 0.9,
+      depthTest: false,
+      depthWrite: false,
+    }))
+    fill.renderOrder = 20
+    lines.renderOrder = 21
+    fill.frustumCulled = false
+    lines.frustumCulled = false
+    group.add(fill)
+    group.add(lines)
+  }
+  return group
+}
+
+function updateSupportSummary(issues) {
+  const floating = (issues || []).filter(i => i[3] === 0).length
+  const overhang = (issues || []).length - floating
+  const text = floating || overhang
+    ? `${t('supportFloating')} ${floating} · ${t('supportOverhang')} ${overhang}`
+    : t('supportNone')
+  if (supportSummary) supportSummary.textContent = text
+  if (supportCount) supportCount.textContent = `${floating} / ${overhang}`
+  if (supportInfoItem) supportInfoItem.style.display = ''
+}
+
+// ---------- 导出比例 ----------
+function updatePrintSize() {
+  if (!printSizeText) return
+  if (!modelBlockSize) {
+    printSizeText.textContent = '-'
+    return
+  }
+  const mm = Number(unitMm) || 10
+  const w = modelBlockSize.x * mm
+  const h = modelBlockSize.y * mm
+  const d = modelBlockSize.z * mm
+  // the ratio is expressed against reality: 1 block ~ 1 m, so 10 mm per block
+  // is 1:100
+  const ratio = Math.round(1000 / mm)
+  const hint = t('ratioHint').replace('{mm}', String(mm)).replace('{scale}', String(ratio))
+  printSizeText.textContent =
+    `${w.toFixed(1)} × ${h.toFixed(1)} × ${d.toFixed(1)} mm  ·  ${hint}`
+}
+
+function blobToImage(bytes) {  return new Promise((resolve, reject) => {
     const blob = new Blob([bytes], { type: 'image/png' })
     const url = URL.createObjectURL(blob)
     const img = new Image()
@@ -641,6 +828,9 @@ function initSettingsPanel() {
   bindToggle('setGrid', 'grid', v => { gridHelper.visible = v })
   bindToggle('setGround', 'ground', v => { ground.visible = v })
   bindToggle('setWireframe', 'wireframe', () => refreshWireframeVisibility())
+  bindToggle('setSupport', 'support', v => {
+    if (currentSupport) currentSupport.visible = v
+  })
 
   const bg = document.getElementById('setBgColor')
   if (bg) {
@@ -658,8 +848,19 @@ function initSettingsPanel() {
   const panel = document.getElementById('settingsPanel')
   const btnOpen = document.getElementById('btnSettings')
   const btnClose = document.getElementById('btnCloseSettings')
-  if (btnOpen) btnOpen.addEventListener('click', () => panel.classList.toggle('open'))
-  if (btnClose) btnClose.addEventListener('click', () => panel.classList.remove('open'))
+  // the panel takes width away from the canvas, so the renderer has to be told
+  const reflow = () => {
+    resize()
+    setTimeout(resize, 280)   // after the width transition
+  }
+  if (btnOpen) btnOpen.addEventListener('click', () => {
+    panel.classList.toggle('open')
+    reflow()
+  })
+  if (btnClose) btnClose.addEventListener('click', () => {
+    panel.classList.remove('open')
+    reflow()
+  })
 
   const reset = document.getElementById('btnResetSettings')
   if (reset) {
@@ -985,6 +1186,9 @@ async function loadMcConfig() {
     if (unitInput) {
       const ex = cfg.export || {}
       unitInput.value = ex.unit_mm ?? '10'
+      const parsed = parseFloat(ex.unit_mm)
+      if (Number.isFinite(parsed) && parsed > 0) unitMm = parsed
+      updatePrintSize()
     }
 
     const packSelect = document.getElementById('mcPackSelect')
@@ -1036,6 +1240,12 @@ async function saveMcConfig() {
     })
     const cfg = await resp.json()
     const status = cfg.status || {}
+    const applied = parseFloat(unitInput ? unitInput.value : '10')
+    if (Number.isFinite(applied) && applied > 0) {
+      unitMm = applied
+      updatePrintSize()
+      await refreshStl()
+    }
     if (mcStatus) {
       mcStatus.textContent = status.ready ? t('saved') + ' · ' + t('mcReady') : t('mcNotSet')
       mcStatus.className = 'status ' + (status.ready ? 'ok' : 'warn')
@@ -1050,6 +1260,84 @@ async function saveMcConfig() {
 
 const btnSaveMc = document.getElementById('btnSaveMc')
 if (btnSaveMc) btnSaveMc.addEventListener('click', saveMcConfig)
+
+// ---------- 导出比例 ----------
+// The ratio lives on the server (config.ini export.unit_mm) because both the
+// STL and the 3MF are generated there, so changing it means saving the config
+// and re-fetching the STL, otherwise the download button hands out a file at
+// the old scale.
+const unitMmInput = document.getElementById('unitMmInput')
+const btnApplyScale = document.getElementById('btnApplyScale')
+const scaleStatus = document.getElementById('scaleStatus')
+
+async function refreshStl() {
+  if (!currentFile) return
+  setLoading(true)
+  try {
+    const form = new FormData()
+    form.append('file', currentFile)
+    const resp = await fetch('/convert', { method: 'POST', body: form })
+    if (resp.ok) {
+      currentStlData = await resp.blob()
+      currentStlName = currentFile.name.replace(/\.litematic$/i, '.stl')
+    }
+  } finally {
+    setLoading(false)
+  }
+}
+
+if (unitMmInput) {
+  unitMmInput.addEventListener('input', () => {
+    const v = parseFloat(unitMmInput.value)
+    if (Number.isFinite(v) && v > 0) {
+      unitMm = v
+      updatePrintSize()
+    }
+  })
+}
+
+async function applyExportScale() {
+  const v = parseFloat(unitMmInput ? unitMmInput.value : '10')
+  if (!Number.isFinite(v) || v <= 0) {
+    if (scaleStatus) {
+      scaleStatus.textContent = '×'
+      scaleStatus.className = 'status warn'
+    }
+    return
+  }
+  const sizeSelect = document.getElementById('textureSizeSelect')
+  const packSelect = document.getElementById('mcPackSelect')
+  const pathInput = document.getElementById('mcPathInput')
+  try {
+    await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        minecraft: {
+          path: pathInput ? pathInput.value.trim() : '',
+          resourcepack: packSelect ? packSelect.value : '',
+          texture_size: sizeSelect ? sizeSelect.value : '16',
+        },
+        export: { unit_mm: String(v) },
+      }),
+    })
+    unitMm = v
+    updatePrintSize()
+    // regenerate the STL so the download matches the new scale
+    await refreshStl()
+    if (scaleStatus) {
+      scaleStatus.textContent = t('scaleApplied')
+      scaleStatus.className = 'status ok'
+    }
+  } catch (err) {
+    if (scaleStatus) {
+      scaleStatus.textContent = err.message
+      scaleStatus.className = 'status warn'
+    }
+  }
+}
+
+if (btnApplyScale) btnApplyScale.addEventListener('click', applyExportScale)
 
 const btnResetColors = document.getElementById('btnResetColors')
 if (btnResetColors) {

@@ -48,6 +48,7 @@
       <div class="info-item"><span class="label" data-i18n="size">尺寸:</span><span class="value" id="modelSize">-</span></div>
       <div class="info-item"><span class="label" data-i18n="volume">体积:</span><span class="value" id="modelVolume">-</span></div>
       <div class="info-item" id="matInfoItem" style="display:none;"><span class="label" data-i18n="materialCount">材质数:</span><span class="value" id="matCount">0</span></div>
+      <div class="info-item" id="supportInfoItem" style="display:none;"><span class="label" data-i18n="supportInfo">支撑:</span><span class="value" id="supportCount">-</span></div>
     </div>
 
     <div class="main-body">
@@ -156,8 +157,26 @@
             <div class="field">
               <label data-i18n="unitSize">每方块尺寸 (mm)</label>
               <input type="number" id="unitMmInput" value="10" min="0.1" step="0.5" spellcheck="false">
-              <p class="hint" data-i18n="unitHint">用于 3MF 导出。Minecraft 一个方块通常按 10mm 打印。</p>
+              <p class="hint" data-i18n="unitHint">同时用于 STL 与 3MF 导出。Minecraft 一个方块通常按 10mm 打印。</p>
             </div>
+            <div class="field">
+              <label data-i18n="printSize">打印尺寸</label>
+              <p class="hint" id="printSizeText">-</p>
+            </div>
+            <div class="panel-actions">
+              <button class="btn btn-primary" id="btnApplyScale" data-i18n="applyScale">应用并重新导出</button>
+              <span class="status" id="scaleStatus"></span>
+            </div>
+          </section>
+
+          <section class="panel-section">
+            <h3 data-i18n="supportTitle">支撑检查</h3>
+            <div class="toggle-row">
+              <label data-i18n="supportCheck">高亮疑似浮空 / 悬垂</label>
+              <input type="checkbox" id="setSupport" checked>
+            </div>
+            <p class="hint" data-i18n="supportHint">半透明高亮可透视模型；红色=浮空，橙色=悬垂</p>
+            <p class="hint" id="supportSummary">-</p>
           </section>
 
           <section class="panel-section">

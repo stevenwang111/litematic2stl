@@ -8,6 +8,10 @@ Convert Minecraft Litematica schematics to 3D-printable STL files with a live 3D
 - **Preview** models in an interactive 3D viewer (rotate / zoom / pan)
 - **Three display modes** – solid / block colour (one colour per block type) / MC textures (original in-game materials)
 - **Coloured export** – export `.3mf` files with per-face colour materials (the de-facto standard for colour 3D printing)
+- **Support check** – finds blocks that **float** (not connected to the lowest layer) or **overhang**
+  (nothing underneath) and highlights them through the model; red = floating, orange = overhang
+- **Adjustable export scale** – "size per block (mm)" is set in the panel, stored in `config.ini`, applied to
+  both STL and 3MF, with the print size shown live (e.g. 690 × 560 × 570 mm)
 - **Render settings panel** – roughness, metalness, exposure, ambient / key / fill / rim light intensity, shadows, grid, ground and wireframe, all live-adjustable
 - **Automatic Minecraft resource detection** – point at a `.minecraft` folder or a client jar and the resource packs and textures are picked up automatically
 - **Colour theming** – dark & light mode for the viewer
@@ -112,11 +116,32 @@ project root so it can be reused next time.
 The panel lists the resource packs found in that folder and lets you choose the
 texture resolution (16×16 / 32×32 / no scaling).
 
-### Export Units
+### Export Units (export scale)
 
 Both STL and 3MF are written in **millimetres**. `export.unit_mm` in
-`config.ini` ("mm per block" in the settings panel) controls how many
-millimetres one Minecraft block maps to; the default is 10 mm (1:1 real scale).
+`config.ini` ("size per block (mm)" under *Export* in the settings panel)
+controls how many millimetres one Minecraft block maps to; the default is 10 mm
+(one block ≈ one metre in the world, i.e. 1:100).
+
+After editing, hit **Apply and re-export**: the config is written and the STL is
+regenerated, so "Download STL" hands out a file at the new scale instead of the
+cached one. The panel shows the resulting print size live.
+
+### Support Check
+
+Hollow builds, tree canopies and the inside of a roof are all air underneath, so
+they cannot be printed as-is. The *Support check* section offers:
+
+- **Floating** (red) – blocks not connected to the lowest layer; the printer
+  cannot start them from anywhere
+- **Overhang** (orange) – connected to the ground, but the cell below is empty;
+  needs support material or a bridge
+
+The highlight is drawn with `depthTest: false`, so it is visible **through** the
+model. Overhangs only draw their exposed underside (the surface that actually
+needs support), floating blocks draw the whole cube. Detection runs in the same
+server-side pass as the mesh (`support_check.py`) and travels in a binary tail
+appended to `mesh.bin`.
 
 ### API Endpoints
 
@@ -173,7 +198,30 @@ litematic2stl/
 - [x] Support more blocks (now covers ~98% of common building blocks)
 - [x] Fix volume calculating issues (fixed the cube top-face winding; volume error went from -67% to 0)
 - [x] Coloured rendering and coloured export (MC texture / block colour / solid modes, coloured 3MF export)
+- [x] Support check (floating / overhang highlight, see-through)
+- [x] Export scale (mm per block) configurable in the UI and persisted
 - [ ] Embed the textures in the exported file (3MF supports it; currently colour-only materials)
+- [ ] Draw translucent blocks (glass, leaves) in a separate pass
+
+## On STEP export (evaluated, not implemented)
+
+Bambu Studio does ship OpenCASCADE (`TKSTEP.dll` / `TKXDESTEP.dll`) and its docs
+recommend STEP — for CAD models. For this tool it buys nothing:
+
+- STEP is a B-rep format; the geometry has to be analytic surfaces. A voxel model
+  has none, so it can only degrade to `FACETED_BREP` (point list + plane + loop per
+  face). At this project's face counts that is **50–90 MB of text** for a model
+  whose 3MF is 2.3 MB, and OCC still has to sew and tessellate it on import.
+- The point of STEP is editability and boolean work. Sliced into 180k planar
+  patches a Minecraft build is neither readable nor editable in CAD.
+- What a slicer actually cares about is a clean mesh, not the container. Our 3MF
+  imports into Bambu Studio with `edges_fixed=0 / degenerate_facets=0 /
+  backwards_edges=0` and slices straight to G-code.
+
+If it is ever wanted, the right shape is one solid per connected component,
+gated to small models (<5000 blocks), and it would drag a 100 MB+ native library
+into the web service. Not worth it today.
+
 
 ## Credits
 
