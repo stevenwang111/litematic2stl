@@ -1358,6 +1358,18 @@ function setLoading(on) {
   loadingOverlay.style.display = on ? 'flex' : 'none'
 }
 
+// Above this many triangles the plain STL is fetched on demand instead of
+// during the upload, because building it a second time roughly doubles the
+// wait on a large blueprint.
+const EAGER_STL_TRIANGLES = 2000000
+
+function triangleCount() {
+  // currentMesh is a Group; the geometry sits on its first child
+  const mesh = currentMesh && currentMesh.userData.mesh
+  const pos = mesh && mesh.geometry && mesh.geometry.attributes.position
+  return pos ? pos.count / 3 : 0
+}
+
 // Every export drops the part onto Y = 0 unless the user opts out, so slicers
 // never see a model floating at its schematic height.
 function seatField(form) {
@@ -1388,15 +1400,12 @@ async function uploadLitematic(file) {
       const zipBlob = await meshResp.blob()
       const name = file.name.replace(/\.litematic$/i, '.stl')
       await loadMesh(await zipBlob.arrayBuffer(), name)
-      // also keep a plain STL for the download button
-      const stlForm = new FormData()
-      stlForm.append('file', file)
-      seatField(stlForm)
-      const stlResp = await fetch('/convert', { method: 'POST', body: stlForm })
-      if (stlResp.ok) {
-        currentStlData = await stlResp.blob()
-        currentStlName = name
-      }
+      currentStlName = name
+      // Fetching the plain STL up front keeps the download button instant, but
+      // it is a second full build of the same schematic.  On a blueprint with
+      // millions of triangles that doubles the load time and parks hundreds of
+      // megabytes in a Blob, so those wait until the download is clicked.
+      if (triangleCount() <= EAGER_STL_TRIANGLES) await refreshStl(file)
       return
     }
 
@@ -1426,7 +1435,9 @@ litematicInput.addEventListener('change', async e => {
 })
 
 // ---------- 下载 STL ----------
-btnDownload.addEventListener('click', () => {
+btnDownload.addEventListener('click', async () => {
+  // A large blueprint defers the plain STL until now, so build it on demand.
+  if (!currentStlData && currentFile) await refreshStl()
   if (!currentStlData) {
     alert(t('errNoModel'))
     return
@@ -1667,17 +1678,18 @@ const unitMmInput = document.getElementById('unitMmInput')
 const btnApplyScale = document.getElementById('btnApplyScale')
 const scaleStatus = document.getElementById('scaleStatus')
 
-async function refreshStl() {
-  if (!currentFile) return
+async function refreshStl(file) {
+  const source = file || currentFile
+  if (!source) return
   setLoading(true)
   try {
     const form = new FormData()
-    form.append('file', currentFile)
+    form.append('file', source)
     seatField(form)
     const resp = await fetch('/convert', { method: 'POST', body: form })
     if (resp.ok) {
       currentStlData = await resp.blob()
-      currentStlName = currentFile.name.replace(/\.litematic$/i, '.stl')
+      currentStlName = source.name.replace(/\.litematic$/i, '.stl')
     }
   } finally {
     setLoading(false)

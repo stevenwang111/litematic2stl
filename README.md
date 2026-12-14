@@ -58,6 +58,45 @@ Geometry data:
 
 Both are auto-generated from the official Minecraft 1.21.11 client jar.
 
+### Blueprints produced by converters
+
+Many builders do not have the original `.litematic` any more – they only have an
+old WorldEdit `.schematic` and convert it with a third-party tool (MCSTools,
+WorldEdit, a web converter) before uploading. Those files are *legally* valid
+litematic files, but they leave out region lists the writer considered empty
+(usually `PendingBlockTicks` and `PendingFluidTicks`), and `litemapy` reads
+those keys without checking::
+
+    for block_ticks in nbt["PendingBlockTicks"]:
+
+so the load dies with ``KeyError: 'PendingBlockTicks'`` before a single block is
+parsed.
+
+`litematic_compat.py` fills the missing lists in (an absent list of pending
+ticks really does mean "none") and rewrites block names the converter copied
+verbatim from a pre-1.13 blueprint (``grass_path`` → ``dirt_path``; the old
+spelling has no model in a modern client jar and the block would be dropped
+silently).
+
+One limitation is worth knowing: a conversion only carries block ids, so the
+**orientation stored in legacy metadata is lost** – stairs, fences, walls and
+doors from such a blueprint all fall back to their default facing (every stair
+faces north, no fence connects). Export `.litematic` straight from Litematica if
+orientation matters.
+
+### Very large blueprints
+
+Mesh size grows linearly with block count: 500k blocks ≈ 6.2M triangles ≈ 600MB
+of vertex data. Such models still load (30 s here, slicing and export work), at
+the cost of two deliberate trade-offs:
+
+- triangles are accumulated in `array('f')` and written out as raw bytes, which
+  drops peak build memory for 500k blocks from ~5 GB to under 700 MB (a Python
+  `list` of floats costs 32 bytes per value, four times the payload)
+- the plain STL is only pre-fetched when the model is ≤2M triangles; larger ones
+  build it when "Download STL" is clicked, so loading does not double and the
+  browser does not hold hundreds of megabytes of Blob it may never use
+
 ### About Colors
 
 The STL format stores geometry only and carries no color, so coloured export goes
@@ -215,6 +254,7 @@ litematic2stl/
 ├── mc_textures.py         # Minecraft model/texture resolver (jar + resource packs)
 ├── model_geometry.py      # official models → per-face geometry + UVs
 ├── mesh_builder.py        # mesh binary encoding
+├── litematic_compat.py    # tolerant litematic loader (converter output)
 ├── threemf.py             # coloured 3MF writer
 ├── block_geometry.py      # block id → geometry family
 ├── stairs_geometry.py     # stair models and rotation parameters

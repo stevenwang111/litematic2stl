@@ -54,6 +54,32 @@
 
 两者均由 Minecraft 1.21.11 客户端 jar 中的官方模型自动生成。
 
+### 兼容转换工具产出的 litematic
+
+很多人手里没有原始 `.litematic`，只有旧版 WorldEdit 的 `.schematic` 蓝图，于是先用
+第三方工具（MCSTools / WorldEdit / 网页转换器）转成 litematic 再拖进来。这类文件
+**格式合法**，但会省略写入方认为"空"的区域列表（最常见是 `PendingBlockTicks`、
+`PendingFluidTicks`），而 `litemapy` 读这两个键时不做存在性判断，直接抛
+`KeyError: 'PendingBlockTicks'`，一个方块都还没解析就失败。
+
+`litematic_compat.py` 在交给 `litemapy` 之前补上缺失的空列表（"没有待处理刻"本来
+就等于空列表），并把转换器照抄的旧方块名改成现代名（例如 `grass_path` →
+`dirt_path`，否则现代客户端 jar 里没有对应模型，整块会被静默丢弃）。
+
+一个限制需要知道：转换只能搬运方块 ID，**元数据里记录的朝向会丢失**，所以这类蓝图
+里的楼梯、栅栏、墙、门会全部回到默认朝向（楼梯全朝北、栅栏互不连接）。要保留朝向，
+请直接用 Litematica 导出 `.litematic`，而不是从 `.schematic` 转换。
+
+### 超大蓝图
+
+网格量随方块数线性增长：约 50 万方块 ≈ 620 万三角形 ≈ 600MB 顶点数据。这类模型仍能
+预览（本机 30 秒内加载完成，可正常切片、导出），为此做了两处取舍：
+
+- 三角形缓冲用 `array('f')` 存放并按字节写出，50 万方块构建时的峰值内存从约 5GB
+  降到 700MB 以下（此前用 Python `list` 存浮点，每个浮点 32 字节）
+- 只有 ≤200 万三角形才在加载后顺手缓存 STL；更大的模型点"下载 STL"时才现场生成，
+  否则加载时间要翻倍、还要在浏览器里常驻几百 MB 的 Blob
+
 ### 关于颜色
 
 STL 格式本身只存储几何数据，不携带颜色。**3MF** 格式支持每个三角面绑定颜色材质，
@@ -188,6 +214,7 @@ litematic2stl/
 ├── mc_textures.py         # Minecraft 模型/贴图解析器（jar + 材质包）
 ├── model_geometry.py      # 官方模型 → 逐面几何 + UV
 ├── mesh_builder.py        # 网格二进制编码
+├── litematic_compat.py    # 宽松的 litematic 读取（兼容转换工具产出）
 ├── threemf.py             # 3MF 彩色导出
 ├── support_check.py       # 浮空 / 悬垂方块检测
 ├── block_geometry.py      # 方块 ID → 几何类别

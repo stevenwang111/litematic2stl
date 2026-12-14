@@ -1,10 +1,12 @@
 import os
 import io
+import sys
 import json
 import struct
 import tempfile
+from array import array
 from flask import Flask, request, send_file, jsonify, make_response
-from litemapy import Schematic
+from litematic_compat import load_schematic
 from stairs_geometry import STAIR_BASE_MODELS, STAIR_VARIANTS
 from block_geometry import block_family
 import config_store
@@ -355,7 +357,7 @@ def litematic_to_stl(filepath, y_min=None, y_max=None, seat=True):
     ``seat`` drops the lowest exported layer onto Y = 0 so the part prints on
     the plate instead of hovering at its schematic height.
     """
-    schem = Schematic.load(filepath)
+    schem = load_schematic(filepath)
 
     entries = []
     skipped = {}
@@ -486,6 +488,26 @@ def _atlas_response(png, rects):
         {k: list(v) for k, v in rects.items()}, separators=(',', ':'))
     return resp
 
+def _floats_to_bytes(values):
+    """Little-endian float32 bytes for a mesh buffer.
+
+    ``build_colored_mesh`` returns ``array('f')``, whose buffer already is what
+    the client parses, so it is written straight out.  Packing with
+    ``struct.pack(..., *values)`` instead would build a temporary tuple with one
+    element per float -- tens of millions of them for a large blueprint.
+    """
+    if isinstance(values, array) and sys.byteorder == 'little':
+        return values.tobytes()
+    return struct.pack('<%df' % len(values), *values)
+
+
+def _uints_to_bytes(values):
+    """Little-endian uint32 bytes; see :func:`_floats_to_bytes`."""
+    if isinstance(values, array) and sys.byteorder == 'little':
+        return values.tobytes()
+    return struct.pack('<%dI' % len(values), *values)
+
+
 @app.route('/api/mesh', methods=['POST'])
 def api_mesh():
     """Convert a schematic into a textured mesh blob."""
@@ -537,10 +559,10 @@ def api_mesh():
     body.write(b'L2SM')
     body.write(struct.pack('<I', len(head)))
     body.write(head)
-    body.write(struct.pack('<%df' % len(positions), *positions))
-    body.write(struct.pack('<%df' % len(normals), *normals))
-    body.write(struct.pack('<%df' % len(uvs), *uvs))
-    body.write(struct.pack('<%dI' % len(faces), *faces))
+    body.write(_floats_to_bytes(positions))
+    body.write(_floats_to_bytes(normals))
+    body.write(_floats_to_bytes(uvs))
+    body.write(_uints_to_bytes(faces))
     # support flags: one <4i> per block, (x, y, z, kind), kind 0 = floating,
     # 1 = overhang.  Sent as binary so a schematic with thousands of problem
     # blocks does not bloat the JSON header.

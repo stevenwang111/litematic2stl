@@ -9,6 +9,7 @@ import json
 import math
 import os
 import threading
+from array import array
 
 from PIL import Image
 
@@ -259,14 +260,14 @@ def build_colored_mesh(filepath, resolver=None, with_support=False,
     ``None`` leaves that end open.  Support analysis always runs on whatever was
     kept, which is the full model in practice.
     """
-    from litemapy import Schematic
+    from litematic_compat import load_schematic
     from block_geometry import block_family
 
     resolver = resolver or get_resolver()
     if resolver is None:
         return None
 
-    schem = Schematic.load(filepath)
+    schem = load_schematic(filepath)
     regions = list(schem.regions.values())
     if not regions:
         return None
@@ -280,10 +281,15 @@ def build_colored_mesh(filepath, resolver=None, with_support=False,
     if low > high:
         return None
 
-    positions = []
-    normals = []
-    uvs = []
-    faces = []
+    # `array` instead of lists: a big blueprint reaches tens of millions of
+    # floats, and a Python float in a list costs 32 bytes against 4 in a
+    # float32 array.  On a 500k-block garden that is 5 GB vs 700 MB of peak
+    # memory, and the buffer can be written out as raw bytes without
+    # unpacking it into a 50-million-element argument tuple.
+    positions = array('f')
+    normals = array('f')
+    uvs = array('f')
+    faces = array('I')
     materials = []
     mat_index = {}
     occupied = set()
