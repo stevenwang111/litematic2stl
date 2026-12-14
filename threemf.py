@@ -1,21 +1,67 @@
 """3MF export with per-face colours.
 
 3MF is the format slicers expect for multi-colour prints: it carries real
-material definitions and assigns them per triangle.  We write one colour
-resource per material and reference it from the triangles.
+material definitions and assigns them per triangle.  One material group holds
+every colour and each triangle references its entry through ``pid``/``p1``.
+
+Two things decide whether the file survives contact with a slicer:
+
+Package layout
+--------------
+::
+
+    [Content_Types].xml
+    _rels/.rels                     <- OPC relationships namespace!
+    3D/3dmodel.model
+
+``_rels/.rels`` must use the *OPC* relationship namespace
+(``.../package/2006/relationships``) with an absolute ``/3D/3dmodel.model``
+target.  A 3MF-specific namespace there leaves the reader unable to resolve the
+relationship set, so the file looks like it contains no geometry at all --
+which is exactly the "does not contain any geometry data" error.
+
+Element namespaces
+------------------
+Every element is written with the *default* namespace.  ElementTree switches to
+an ``ns0:`` prefix as soon as a second namespace is registered, and some
+loaders (Bambu Studio) match on the plain element names, so ``ns0:Types`` or
+``ns0:Relationship`` makes the whole package unreadable even though the XML is
+perfectly valid.  Both package parts are therefore emitted as literal strings.
+
+One object, not one object per colour
+-------------------------------------
+Splitting the mesh into an object per material was tried and rejected: the
+material regions are open surface patches (only the visible faces of a block
+carry that texture), and slicers refuse open shells, so every plate failed with
+"Failed slicing the model".  A single closed mesh with per-triangle properties
+slices fine.
 """
 import io
 import zipfile
 import xml.etree.ElementTree as ET
 
-CT_NS = 'http://schemas.microsoft.com/3dmanufacturing/core/2015/02'
-MODEL_NS = 'http://schemas.microsoft.com/3dmanufacturing/material/2015/02'
-REL_NS = 'http://schemas.microsoft.com/3dmanufacturing/relationships/2013/01'
+CORE_NS = 'http://schemas.microsoft.com/3dmanufacturing/core/2015/02'
 CONTENT_TYPES_NS = 'http://schemas.openxmlformats.org/package/2006/content-types'
+OPC_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships'
+REL_TYPE_MODEL = 'http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel'
 
-ET.register_namespace('', CT_NS)
-ET.register_namespace('m', MODEL_NS)
-ET.register_namespace('r', REL_NS)
+# `basematerials` is part of the 3MF *core* specification, not of the materials
+# extension (that one only adds colorgroup / texture2dgroup / multiproperties).
+# Emitting it as `m:basematerials` makes readers skip the colours entirely.
+ET.register_namespace('', CORE_NS)
+
+_CONTENT_TYPES = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<Types xmlns="%s">'
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
+    '</Types>' % CONTENT_TYPES_NS)
+
+_PACKAGE_RELS = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<Relationships xmlns="%s">'
+    '<Relationship Id="rel0" Target="/3D/3dmodel.model" Type="%s"/>'
+    '</Relationships>' % (OPC_REL_NS, REL_TYPE_MODEL))
 
 
 def _hex(color):
@@ -27,33 +73,16 @@ def build_3mf(positions, uvs, faces, materials, name='model', scale=10.0):
     """Return the bytes of a 3MF file.
 
     positions : flat list of floats, 3 per vertex
-    uvs       : flat list of floats, 2 per vertex
+    uvs       : flat list of floats, 2 per vertex (unused by 3MF, kept for
+                symmetry with the mesh builder)
     faces     : list of material indices, one per triangle
     materials : list of dicts with 'name' and 'color' (r, g, b)
     scale     : millimetres per block (the file declares millimeter units)
     """
-    ct = ET.Element('{%s}Types' % CT_NS)
-    ET.SubElement(ct, '{%s}Default' % CT_NS, Extension='.rels',
-                  ContentType='application/vnd.openxmlformats-package.relationships+xml')
-    ET.SubElement(ct, '{%s}Default' % CT_NS, Extension='.model',
-                  ContentType='application/vnd.ms-package.3dmanufacturing-3dmodel+xml')
+    scale = float(scale)
 
-    rels = ET.Element('{%s}Relationships' % REL_NS)
-    ET.SubElement(rels, '{%s}Relationship' % REL_NS, Id='rel-1',
-                  Target='/3D/3dmodel.model',
-                  Type='http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel')
-
-    root = ET.Element('{%s}model' % CT_NS)
-    root.set('unit', 'millimeter')
-    root.set('{http://www.w3.org/XML/1998/namespace}lang', 'en-US')
-
-    resources = ET.SubElement(root, '{%s}resources' % CT_NS)
-    obj = ET.SubElement(resources, '{%s}object' % CT_NS, id='1',
-                        type='model')
-    mesh = ET.SubElement(obj, '{%s}mesh' % CT_NS)
-
-    # De-duplicate vertices: a box shares its corners between the two
-    # triangles of each quad, so this roughly halves the file size.
+    # De-duplicate vertices: a box shares its corners between the two triangles
+    # of every quad, so this is what keeps the file from tripling in size.
     unique = []
     index_map = {}
     triangles = []
@@ -70,46 +99,63 @@ def build_3mf(positions, uvs, faces, materials, name='model', scale=10.0):
                 index_map[key] = got
                 unique.append(key)
             idx.append(got)
-        triangles.append(idx)
+        # Skip degenerate triangles (collapsed quads, zero-area faces): some
+        # slicers mark a mesh containing them as invalid.
+        if len(set(idx)) == 3:
+            triangles.append((idx[0], idx[1], idx[2], faces[t]))
 
-    vertices = ET.SubElement(mesh, '{%s}vertices' % CT_NS)
+    if not triangles:
+        raise ValueError('nothing to export: the mesh has no triangles')
+
+    root = ET.Element('{%s}model' % CORE_NS)
+    root.set('unit', 'millimeter')
+    root.set('{http://www.w3.org/XML/1998/namespace}lang', 'en-US')
+    ET.SubElement(root, '{%s}metadata' % CORE_NS,
+                  name='Application').text = 'litematic2stl'
+    ET.SubElement(root, '{%s}metadata' % CORE_NS,
+                  name='Title').text = str(name)
+
+    resources = ET.SubElement(root, '{%s}resources' % CORE_NS)
+
+    # One group, one entry per material.  Triangles select an entry through
+    # pid (group id) + p1 (index *inside* the group).  Putting the group id into
+    # p1 -- the classic mistake -- makes readers reject the property reference.
+    group_id = 1
+    group = ET.SubElement(resources, '{%s}basematerials' % CORE_NS,
+                          id=str(group_id))
+    for i, mat in enumerate(materials):
+        ET.SubElement(group, '{%s}base' % CORE_NS,
+                      name=str(mat.get('name', 'material_%d' % i))[:255],
+                      displaycolor=_hex(mat.get('color', (128, 128, 128))))
+    n_colors = len(materials)
+
+    obj_id = group_id + 1
+    obj = ET.SubElement(resources, '{%s}object' % CORE_NS, id=str(obj_id),
+                        type='model', name=str(name))
+    mesh = ET.SubElement(obj, '{%s}mesh' % CORE_NS)
+
+    vertices = ET.SubElement(mesh, '{%s}vertices' % CORE_NS)
     for x, y, z in unique:
-        ET.SubElement(vertices, '{%s}vertex' % CT_NS, x='%.4f' % x,
+        ET.SubElement(vertices, '{%s}vertex' % CORE_NS, x='%.4f' % x,
                       y='%.4f' % y, z='%.4f' % z)
 
-    # one colour resource per material
-    base_id = 2
-    colour_ids = {}
-    for i, mat in enumerate(materials):
-        colour = ET.SubElement(resources, '{%s}basematerials' % MODEL_NS,
-                               id=str(base_id + i))
-        ET.SubElement(colour, '{%s}base' % MODEL_NS,
-                      name=str(mat.get('name', 'material_%d' % i)),
-                      displaycolor=_hex(mat.get('color', (128, 128, 128))))
-        colour_ids[i] = base_id + i
+    triangles_el = ET.SubElement(mesh, '{%s}triangles' % CORE_NS)
+    for a, b, c, mat_idx in triangles:
+        if 0 <= mat_idx < n_colors:
+            ET.SubElement(triangles_el, '{%s}triangle' % CORE_NS,
+                          v1=str(a), v2=str(b), v3=str(c),
+                          pid=str(group_id), p1=str(mat_idx))
+        else:
+            ET.SubElement(triangles_el, '{%s}triangle' % CORE_NS,
+                          v1=str(a), v2=str(b), v3=str(c))
 
-    triangles_el = ET.SubElement(mesh, '{%s}triangles' % CT_NS)
-    for t, idx in enumerate(triangles):
-        attrs = {
-            'v1': str(idx[0]), 'v2': str(idx[1]), 'v3': str(idx[2]),
-        }
-        mat_idx = faces[t]
-        if mat_idx in colour_ids:
-            attrs['pid'] = str(colour_ids[mat_idx])
-            attrs['p1'] = str(colour_ids[mat_idx])
-        ET.SubElement(triangles_el, '{%s}triangle' % CT_NS, **attrs)
-
-    build = ET.SubElement(root, '{%s}build' % CT_NS)
-    ET.SubElement(build, '{%s}item' % CT_NS, objectid='1')
+    build = ET.SubElement(root, '{%s}build' % CORE_NS)
+    ET.SubElement(build, '{%s}item' % CORE_NS, objectid=str(obj_id))
 
     out = io.BytesIO()
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
-        z.writestr('[Content_Types].xml',
-                   '<?xml version="1.0" encoding="UTF-8"?>\n'
-                   + ET.tostring(ct, encoding='unicode'))
-        z.writestr('_rels/.rels',
-                   '<?xml version="1.0" encoding="UTF-8"?>\n'
-                   + ET.tostring(rels, encoding='unicode'))
+        z.writestr('[Content_Types].xml', _CONTENT_TYPES)
+        z.writestr('_rels/.rels', _PACKAGE_RELS)
         z.writestr('3D/3dmodel.model',
                    '<?xml version="1.0" encoding="UTF-8"?>\n'
                    + ET.tostring(root, encoding='unicode'))

@@ -533,7 +533,7 @@ def api_export_3mf():
 
     return send_file(
         io.BytesIO(data),
-        mimetype='application/vnd.ms-package.3dmanufacturing-3dmodel+xml',
+        mimetype='model/3mf',
         as_attachment=True,
         download_name=os.path.splitext(file.filename)[0] + '.3mf'
     )

@@ -68,6 +68,13 @@ through **3MF**, which supports per-triangle colour materials:
 Texture resolution defaults to 16×16; the settings panel also offers 32×32 and
 "no scaling" (keep the original resolution).
 
+> **Slicer compatibility**: the 3MF is written with the standard
+> `basematerials` resource plus per-triangle `pid`/`p1`. PrusaSlicer and
+> OrcaSlicer split the object by material; **Bambu Studio ignores the per-face
+> materials**, so the model lands as a single object on filament 1 (the colours
+> stay in the file but have to be assigned by hand). The geometry itself slices
+> fine — verified by producing G-code from Bambu Studio's CLI.
+
 ## Requirements
 
 - Python 3.8+
