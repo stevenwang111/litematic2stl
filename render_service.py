@@ -234,16 +234,30 @@ def texture_color(texture_ref, resolver=None):
 # schematic -> textured mesh
 # --------------------------------------------------------------------------
 
-def build_colored_mesh(filepath, resolver=None, with_support=False):
-    """Convert a schematic into (positions, normals, uvs, faces, materials).
+def build_colored_mesh(filepath, resolver=None, with_support=False,
+                       y_min=None, y_max=None):
+    """Convert a schematic into mesh data.
 
-    `materials` is a list of dicts: {name, color, texture, uv}.
-    `faces` holds one material index per triangle.
+    Returns a dict::
 
-    With ``with_support=True`` a sixth element is returned,
-    ``{'floating': [...], 'overhang': [...]}`` holding the block coordinates
-    The occupancy set is collected in the same pass so the schematic only has to
-    be walked once.
+        {'positions', 'normals', 'uvs', 'faces', 'materials',
+         'layers': [[y, triangle_count], ...],     # ascending, non-empty only
+         'layerRange': [lowest_y, highest_y],
+         'blockCount': int,
+         'support': {'floating': [...], 'overhang': [...]}}   # if requested
+
+    `materials` is a list of dicts: {name, color, texture, uv}; `faces` holds
+    one material index per triangle.
+
+    Triangles are emitted one Y layer at a time, so a contiguous run of
+    triangles always covers a contiguous run of layers.  That is what lets the
+    viewer slice by moving ``geometry.setDrawRange`` instead of rebuilding the
+    mesh on every slider move, and it makes a layer-ranged export a plain filter
+    in the same walk.
+
+    ``y_min`` / ``y_max`` restrict the result to the closed layer interval;
+    ``None`` leaves that end open.  Support analysis always runs on whatever was
+    kept, which is the full model in practice.
     """
     from litemapy import Schematic
     from block_geometry import block_family
@@ -253,6 +267,18 @@ def build_colored_mesh(filepath, resolver=None, with_support=False):
         return None
 
     schem = Schematic.load(filepath)
+    regions = list(schem.regions.values())
+    if not regions:
+        return None
+
+    y_ranges = [region.range_y() for region in regions]
+    full_min = min(r.start for r in y_ranges)
+    full_max = max(r.stop - 1 for r in y_ranges)
+
+    low = full_min if y_min is None else max(full_min, int(y_min))
+    high = full_max if y_max is None else min(full_max, int(y_max))
+    if low > high:
+        return None
 
     positions = []
     normals = []
@@ -261,6 +287,7 @@ def build_colored_mesh(filepath, resolver=None, with_support=False):
     materials = []
     mat_index = {}
     occupied = set()
+    layers = []
 
     def material_for(texture_ref):
         if texture_ref in mat_index:
@@ -274,9 +301,13 @@ def build_colored_mesh(filepath, resolver=None, with_support=False):
         })
         return idx
 
-    for region in schem.regions.values():
-        for x in region.range_x():
-            for y in region.range_y():
+    for y in range(low, high + 1):
+        before = len(faces)
+        # y outermost: a layer's triangles end up adjacent in `faces`
+        for region, yr in zip(regions, y_ranges):
+            if y < yr.start or y >= yr.stop:
+                continue
+            for x in region.range_x():
                 for z in region.range_z():
                     block = region[x, y, z]
                     bid = block.id
@@ -309,20 +340,51 @@ def build_colored_mesh(filepath, resolver=None, with_support=False):
                                 uvs.extend(uv_quad[k])
                             faces.append(mi)
 
+        if len(faces) > before:
+            layers.append([y, len(faces) - before])
+
+    data = {
+        'positions': positions,
+        'normals': normals,
+        'uvs': uvs,
+        'faces': faces,
+        'materials': materials,
+        'layers': layers,
+        'layerRange': [full_min, full_max],
+        'blockCount': len(occupied),
+    }
+
     if with_support:
         from support_check import analyze
         floating, overhang = analyze(occupied)
-        return (positions, normals, uvs, faces, materials,
-                {'floating': floating, 'overhang': overhang})
+        data['support'] = {'floating': floating, 'overhang': overhang}
 
-    return positions, normals, uvs, faces, materials
+    return data
 
 
-def export_3mf(filepath):
-    """Build a coloured 3MF file from a schematic."""
-    result = build_colored_mesh(filepath)
-    if result is None:
+def export_3mf(filepath, y_min=None, y_max=None, name=None, seat=True):
+    """Build a coloured 3MF file from a schematic (optionally layer-ranged).
+
+    ``seat`` moves the lowest exported layer to Y = 0.  A middle layer range
+    otherwise sits at its original height and slicers treat the plate as empty.
+    """
+    data = build_colored_mesh(filepath, y_min=y_min, y_max=y_max)
+    if data is None or not data['faces']:
         return None
-    positions, normals, uvs, faces, materials = result
-    return build_3mf(positions, uvs, faces, materials,
+
+    if seat and data['layers']:
+        lowest = data['layers'][0][0]
+        if lowest:
+            positions = data['positions']
+            for i in range(1, len(positions), 3):
+                positions[i] -= lowest
+
+    if name is None:
+        name = 'model'
+        if y_min is not None or y_max is not None:
+            low = data['layers'][0][0] if data['layers'] else y_min
+            high = data['layers'][-1][0] if data['layers'] else y_max
+            name = 'model_y%s-%s' % (low, high)
+    return build_3mf(data['positions'], data['uvs'], data['faces'],
+                     data['materials'], name=name,
                      scale=config_store.unit_mm())

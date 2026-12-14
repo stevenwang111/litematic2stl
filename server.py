@@ -47,12 +47,28 @@ def set_unit_scale(value):
         UNIT_SCALE = 1.0
     return UNIT_SCALE
 
+# Vertical shift applied to every vertex, in blocks.  Exporting a middle layer
+# range would otherwise leave the part hanging in the air at its original Y and
+# slicers reject it as "not on the plate"; dropping the lowest exported layer
+# onto Y = 0 makes each export a printable part.
+Y_OFFSET = 0.0
+
+def set_y_offset(value):
+    global Y_OFFSET
+    try:
+        Y_OFFSET = float(value)
+    except (TypeError, ValueError):
+        Y_OFFSET = 0.0
+    return Y_OFFSET
+
 def write_triangle(buf, normal, v0, v1, v2):
     for f in normal:
         buf.write(struct.pack('<f', float(f)))
     s = UNIT_SCALE
+    dy = Y_OFFSET
     for v in (v0, v1, v2):
-        buf.write(struct.pack('<3f', float(v[0]) * s, float(v[1]) * s, float(v[2]) * s))
+        buf.write(struct.pack('<3f', float(v[0]) * s, (float(v[1]) + dy) * s,
+                              float(v[2]) * s))
     buf.write(struct.pack('<H', 0))
 
 def write_box(buf, x0, y0, z0, x1, y1, z1):
@@ -333,7 +349,12 @@ def entry_triangles(entry):
         return 12
     return 0
 
-def litematic_to_stl(filepath):
+def litematic_to_stl(filepath, y_min=None, y_max=None, seat=True):
+    """Write a binary STL.  ``y_min``/``y_max`` bound the layers inclusively.
+
+    ``seat`` drops the lowest exported layer onto Y = 0 so the part prints on
+    the plate instead of hovering at its schematic height.
+    """
     schem = Schematic.load(filepath)
 
     entries = []
@@ -341,6 +362,10 @@ def litematic_to_stl(filepath):
     for region in schem.regions.values():
         for x in region.range_x():
             for y in region.range_y():
+                if y_min is not None and y < y_min:
+                    continue
+                if y_max is not None and y > y_max:
+                    continue
                 for z in range(region.range_z().start, region.range_z().stop):
                     block = region[x, y, z]
                     bid = block.id
@@ -376,6 +401,11 @@ def litematic_to_stl(filepath):
                         entries.append(('trapdoor', x, y, z, props))
 
     tri_count = sum(entry_triangles(e) for e in entries)
+    if tri_count == 0:
+        raise ValueError('empty_layer_range')
+
+    lowest = min((e[2] for e in entries), default=0)
+    set_y_offset(-lowest if seat else 0)
 
     buf = io.BytesIO()
     buf.write(b'\x00' * 80)
@@ -471,10 +501,15 @@ def api_mesh():
     temp_path = os.path.join(tempfile.gettempdir(), 'litematic_mesh_' + file.filename)
     file.save(temp_path)
     try:
-        result = render_service.build_colored_mesh(temp_path, with_support=True)
-        if result is None:
+        data = render_service.build_colored_mesh(temp_path, with_support=True)
+        if data is None:
             return jsonify({'error': 'conversion_failed'}), 500
-        positions, normals, uvs, faces, materials, support = result
+        positions = data['positions']
+        normals = data['normals']
+        uvs = data['uvs']
+        faces = data['faces']
+        materials = data['materials']
+        support = data.get('support') or {}
     finally:
         os.remove(temp_path)
 
@@ -492,6 +527,10 @@ def api_mesh():
         'materials': materials,
         'atlas': 'atlas.png' if png else None,
         'support': {'floating': len(floating), 'overhang': len(overhang)},
+        # [[y, triangleCount], ...] ascending: the client slices by moving the
+        # geometry draw range, which needs the triangles grouped by layer.
+        'layers': data['layers'],
+        'layerRange': data['layerRange'],
     }
     head = json.dumps(header, ensure_ascii=False).encode('utf-8')
     body = io.BytesIO()
@@ -523,6 +562,41 @@ def api_mesh():
         z.writestr('atlas.png', png)
     return send_file(io.BytesIO(zip_buf.getvalue()), mimetype='application/zip')
 
+def layer_params():
+    """Read the optional closed layer interval from the multipart form.
+
+    Both bounds are inclusive Minecraft Y levels; missing/blank means "open".
+    Returns (None, None) when the request asks for the whole model.
+    """
+    def _bound(name):
+        raw = request.form.get(name)
+        if raw is None or str(raw).strip() == '':
+            return None
+        try:
+            return int(float(raw))
+        except (TypeError, ValueError):
+            return None
+
+    low, high = _bound('layer_min'), _bound('layer_max')
+    if low is not None and high is not None and low > high:
+        low, high = high, low
+    return low, high
+
+
+def layer_suffix(low, high):
+    if low is None and high is None:
+        return ''
+    return '_y%s-%s' % ('?' if low is None else low, '?' if high is None else high)
+
+
+def seat_flag():
+    """Whether to drop the exported part onto Y = 0 (default yes)."""
+    raw = request.form.get('seat')
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in ('0', 'false', 'off', 'no', '')
+
+
 @app.route('/api/export/3mf', methods=['POST'])
 def api_export_3mf():
     if 'file' not in request.files:
@@ -533,20 +607,23 @@ def api_export_3mf():
     if render_service.get_resolver() is None:
         return jsonify({'error': 'minecraft_not_configured'}), 503
 
+    low, high = layer_params()
+    seat = seat_flag()
     temp_path = os.path.join(tempfile.gettempdir(), 'litematic_3mf_' + file.filename)
     file.save(temp_path)
     try:
-        data = render_service.export_3mf(temp_path)
+        data = render_service.export_3mf(temp_path, low, high, seat=seat)
     finally:
         os.remove(temp_path)
     if data is None:
-        return jsonify({'error': 'conversion_failed'}), 500
+        return jsonify({'error': 'empty_layer_range'}), 400
 
+    stem = os.path.splitext(file.filename)[0]
     return send_file(
         io.BytesIO(data),
         mimetype='model/3mf',
         as_attachment=True,
-        download_name=os.path.splitext(file.filename)[0] + '.3mf'
+        download_name=stem + layer_suffix(low, high) + '.3mf'
     )
 
 @app.route('/convert', methods=['POST'])
@@ -558,20 +635,26 @@ def convert():
     if file.filename == '':
         return 'No file selected', 400
 
+    low, high = layer_params()
+    seat = seat_flag()
     temp_path = os.path.join(tempfile.gettempdir(), 'litematica_' + file.filename)
     file.save(temp_path)
 
     try:
         set_unit_scale(config_store.unit_mm())
-        stl_data = litematic_to_stl(temp_path)
+        try:
+            stl_data = litematic_to_stl(temp_path, low, high, seat=seat)
+        except ValueError:
+            return jsonify({'error': 'empty_layer_range'}), 400
+        stem = os.path.splitext(file.filename)[0]
         return send_file(
             io.BytesIO(stl_data),
             mimetype='application/octet-stream',
             as_attachment=True,
-            download_name=os.path.splitext(file.filename)[0] + '.stl'
+            download_name=stem + layer_suffix(low, high) + '.stl'
         )
     finally:
         os.remove(temp_path)
 
 if __name__ == '__main__':
-    app.run(host='localhost', port=8080, debug=True)
+    app.run(host='localhost', port=8081, debug=True)

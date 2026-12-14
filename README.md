@@ -9,7 +9,9 @@ Convert Minecraft Litematica schematics to 3D-printable STL files with a live 3D
 - **Three display modes** – solid / block colour (one colour per block type) / MC textures (original in-game materials)
 - **Coloured export** – export `.3mf` files with per-face colour materials (the de-facto standard for colour 3D printing)
 - **Support check** – finds blocks that **float** (not connected to the lowest layer) or **overhang**
-  (nothing underneath) and highlights them through the model; red = floating, orange = overhang
+  <br>(empty cell below); the highlight sees through the model
+- **Layer slicing** – a vertical dual-handle rail on the right sets a closed Y interval and hides everything outside it
+- **Layer-range export** – export only the layers inside `[a, b]` (STL / 3MF), seated on the bed by default
 - **Adjustable export scale** – "size per block (mm)" is set in the panel, stored in `config.ini`, applied to
   both STL and 3MF, with the print size shown live (e.g. 690 × 560 × 570 mm)
 - **Render settings panel** – roughness, metalness, exposure, ambient / key / fill / rim light intensity, shadows, grid, ground and wireframe, all live-adjustable
@@ -143,21 +145,53 @@ needs support), floating blocks draw the whole cube. Detection runs in the same
 server-side pass as the mesh (`support_check.py`) and travels in a binary tail
 appended to `mesh.bin`.
 
+### Layer Slicing and Layer-Range Export
+
+Once a model is loaded a vertical rail appears along the right of the viewport
+(Minecraft's Y axis is the vertical axis on screen):
+
+- Two handles set a **closed interval** `[low, high]`, shown as `Y 12 – 45 · 34 layers`
+- Drag a handle to move that bound, drag the coloured band to shift the whole
+  window, click the bare track to jump the nearest bound, double-click the track
+  (or press ⟳) to show everything again
+- Layers outside the interval are not drawn; the grid/ground follows the cut
+  plane so the slice sits on the platform instead of hovering in mid-air
+
+The backend emits triangles **layer by layer**, so "show layers a–b" is just a
+`geometry.setDrawRange()` on a contiguous run -- dragging never rebuilds the mesh
+or hits the server. The support overlay records per-layer spans too and is
+clipped the same way.
+
+The *Advanced export* section shares that interval (what you see is what you get):
+
+- Type the from/to layer directly; the viewport follows immediately
+- **Export range STL / 3MF** writes only the layers inside `[a, b]`, with a
+  `_y{a}-{b}` filename suffix
+- An interval with no blocks answers `400 {"error":"empty_layer_range"}`
+
+**Drop onto the bed** is on by default: exports move their lowest layer to Y=0.
+A middle layer range would otherwise keep its schematic height, and slicers
+report the plate as empty (`no object fully inside plate`). Uncheck it to keep the
+original coordinates.
+
 ### API Endpoints
 
 **POST** `/convert` – Upload a `.litematic` file and receive a binary `.stl` response.
 
 - Request: `multipart/form-data` with field name `file`
+- Optional: `layer_min` / `layer_max` (closed layer interval), `seat=0` to keep the schematic height (seating is on by default)
 - Response: `application/octet-stream` (binary STL, millimetres)
 
 **POST** `/api/mesh` – Upload a `.litematic` file and receive a zipped textured mesh.
 
 - Request: `multipart/form-data` with field name `file`
 - Response: `application/zip` containing `mesh.bin` (positions / normals / UVs / face indices) and `atlas.png`
+- The JSON header carries `layers: [[y, triangles], ...]` (ascending) and `layerRange: [lowest, highest]`
 
 **POST** `/api/export/3mf` – Upload a `.litematic` file and receive a coloured `.3mf`.
 
 - Request: `multipart/form-data` with field name `file`
+- Optional: `layer_min` / `layer_max` / `seat=0`, as above
 - Response: `application/octet-stream` (3MF, millimetres, per-face colour materials)
 
 **GET** `/api/config` – Read the current configuration (`config.ini`).

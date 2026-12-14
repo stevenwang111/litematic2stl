@@ -240,6 +240,7 @@ body {
   margin-bottom: 4px;
 }
 .field input[type="text"],
+.field input[type="number"],
 .field select {
   width: 100%;
   padding: 6px 8px;
@@ -435,6 +436,116 @@ body {
 .placeholder p {
   font-size: 16px;
 }
+
+/* ---------- 分层切片滑杆 ---------- */
+.slice-rail {
+  position: absolute;
+  top: 50%;
+  right: 18px;
+  transform: translateY(-50%);
+  height: 82%;
+  max-height: 780px;
+  min-height: 220px;
+  width: 26px;
+  display: none;
+  flex-flow: column nowrap;
+  align-items: center;
+  gap: 8px;
+  z-index: 6;
+  pointer-events: none;   /* only the track and the reset button take input */
+}
+.slice-rail.visible { display: flex; }
+.slice-rail.full .slice-tip { opacity: .55; }
+.slice-rail.full .slice-band {
+  background: rgba(255,255,255,.5);
+  box-shadow: none;
+}
+.slice-cap {
+  font-size: 10px;
+  line-height: 1;
+  padding: 3px 5px;
+  border-radius: 4px;
+  color: var(--text-secondary);
+  background: rgba(17,24,39,.55);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  flex-shrink: 0;
+}
+.slice-track {
+  position: relative;
+  flex: 1;
+  width: 6px;
+  border-radius: 3px;
+  background: rgba(255,255,255,.16);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.08);
+  pointer-events: auto;
+  touch-action: none;
+  cursor: ns-resize;
+}
+.slice-band {
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  border-radius: 3px;
+  background: linear-gradient(180deg, #7ecfff, #e94560);
+  box-shadow: 0 0 10px rgba(233,69,96,.45);
+  cursor: grab;
+  touch-action: none;
+}
+.slice-band:active { cursor: grabbing; }
+.slice-handle {
+  position: absolute;
+  left: 50%;
+  width: 22px;
+  height: 12px;
+  margin: -6px 0 0 -11px;
+  border-radius: 6px;
+  border: 2px solid #e94560;
+  background: #ffffff;
+  box-shadow: 0 2px 6px rgba(0,0,0,.5);
+  cursor: ns-resize;
+  touch-action: none;
+}
+.slice-handle:hover { background: #ffe3ea; }
+.slice-tip {
+  position: absolute;
+  right: calc(100% + 12px);
+  transform: translateY(-50%);
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(126,207,255,.35);
+  background: rgba(15,23,42,.9);
+  color: #e8eefc;
+  font-size: 11px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  transition: opacity .2s;
+}
+.slice-reset {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: rgba(17,24,39,.6);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.slice-reset:hover {
+  color: #fff;
+  border-color: #e94560;
+}
+.layer-range {
+  display: flex;
+  gap: 10px;
+}
+.layer-range .field { flex: 1; min-width: 0; }
+.panel-actions.wrap { flex-wrap: wrap; }
 .colors-bar {
   display: flex;
   flex-flow: row wrap;

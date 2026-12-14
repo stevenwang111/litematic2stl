@@ -21,6 +21,17 @@ const supportSummary = document.getElementById('supportSummary')
 const printSizeText = document.getElementById('printSizeText')
 const loadingOverlay = document.getElementById('loadingOverlay')
 
+// 分层切片 UI
+const sliceRail = document.getElementById('sliceRail')
+const sliceTrack = document.getElementById('sliceTrack')
+const sliceBand = document.getElementById('sliceBand')
+const sliceHandleHigh = document.getElementById('sliceHandleHigh')
+const sliceHandleLow = document.getElementById('sliceHandleLow')
+const sliceTip = document.getElementById('sliceTip')
+const sliceCapHigh = document.getElementById('sliceCapHigh')
+const sliceCapLow = document.getElementById('sliceCapLow')
+const btnSliceReset = document.getElementById('btnSliceReset')
+
 initI18n()
 
 // ---------- Three.js 场景 ----------
@@ -143,6 +154,13 @@ let currentBlockColors = {}    // texture name -> {r,g,b}
 let currentFile = null         // the File object of the loaded litematic
 let modelBlockSize = null      // model size in blocks, for the mm readout
 let unitMm = 10                // export scale: millimetres per block
+// Layer slicing.  The backend emits the triangles one Y layer at a time, so a
+// contiguous run of triangles is a contiguous run of layers and the whole
+// slice feature is just a moving geometry draw range.
+let sliceLayers = null         // [[y, triangleStart, triangleCount], ...] asc
+let sliceRange = null          // [minY, maxY] of the whole schematic
+let sliceLow = null            // currently visible layers (inclusive)
+let sliceHigh = null
 
 function clearModel() {
   if (currentMesh) {
@@ -168,6 +186,12 @@ function clearModel() {
   currentStlData = null
   currentStlName = 'model.stl'
   modelBlockSize = null
+  sliceLayers = null
+  sliceRange = null
+  sliceLow = null
+  sliceHigh = null
+  if (sliceRail) sliceRail.classList.remove('visible', 'full')
+  resetAdvExport()
   placeholder.style.display = 'flex'
   fileName.textContent = '-'
   faceCount.textContent = '0'
@@ -198,9 +222,10 @@ function computeVolume(geometry) {
     }
   } else {
     for (let i = 0; i < pos.count; i += 3) {
-      const a = new THREE.Vector3().fromBufferAttribute(pos, indexAttr.getX(i))
-      const b = new THREE.Vector3().fromBufferAttribute(pos, indexAttr.getX(i + 1))
-      const c = new THREE.Vector3().fromBufferAttribute(pos, indexAttr.getX(i + 2))
+      // non-indexed geometry (every STL) has no index buffer to look up
+      const a = new THREE.Vector3().fromBufferAttribute(pos, i)
+      const b = new THREE.Vector3().fromBufferAttribute(pos, i + 1)
+      const c = new THREE.Vector3().fromBufferAttribute(pos, i + 2)
       vol += a.dot(b.cross(c)) / 6
     }
   }
@@ -336,6 +361,9 @@ function loadMesh(zipBuffer, name) {
     currentMesh.add(meshObj)
     currentMesh.userData.mesh = meshObj
     currentMesh.userData.atlasRects = rects || {}
+    // block-space origin and scale, so the slice can position the grid at the
+    // cut plane
+    currentMesh.userData.sliceFrame = { minY: bb0.min.y, scale: placed.scale }
     scene.add(currentMesh)
     currentMaterial = material
 
@@ -384,6 +412,7 @@ function loadMesh(zipBuffer, name) {
     applyMaterialSettings()
     refreshWireframeVisibility()
     buildColorMap()
+    setupSlice(header)
   })
 }
 
@@ -511,9 +540,13 @@ function parseMesh(bytes) {
 const SUPPORT_COLORS = { 0: 0xff3b30, 1: 0xffa726 }
 
 function buildSupportGeometry(cells, cx, cz, minY, scale, wholeBox) {
-  // Return {faces, edges} BufferGeometries in model space.
+  // Returns the two geometries plus, for each, the vertex span of every Y layer
+  // so the overlay can be sliced with setDrawRange exactly like the model.
   const facePos = []
   const edgePos = []
+  const faceLayers = []
+  const edgeLayers = []
+  let layerY = null
   // local corners of one block, in block units
   const x0 = (x) => (x - cx) * scale
   const x1 = (x) => (x + 1 - cx) * scale
@@ -523,6 +556,11 @@ function buildSupportGeometry(cells, cx, cz, minY, scale, wholeBox) {
   const z1 = (z) => (z + 1 - cz) * scale
 
   for (const [x, y, z] of cells) {
+    if (y !== layerY) {
+      layerY = y
+      faceLayers.push({ y, start: facePos.length / 3 })
+      edgeLayers.push({ y, start: edgePos.length / 3 })
+    }
     // bottom face, slightly lifted so it does not fight with the model below
     const by = y0(y) + scale * 0.004
     const quad = [
@@ -562,13 +600,26 @@ function buildSupportGeometry(cells, cx, cz, minY, scale, wholeBox) {
     }
   }
 
+  const closeRanges = (ranges, total) => {
+    for (let i = 0; i < ranges.length; i++) {
+      const next = i + 1 < ranges.length ? ranges[i + 1].start : total
+      ranges[i].count = next - ranges[i].start
+    }
+    return ranges
+  }
+
   const faces = new THREE.BufferGeometry()
   faces.setAttribute('position', new THREE.Float32BufferAttribute(facePos, 3))
   faces.computeVertexNormals()
 
   const edges = new THREE.BufferGeometry()
   edges.setAttribute('position', new THREE.Float32BufferAttribute(edgePos, 3))
-  return { faces, edges }
+  return {
+    faces,
+    edges,
+    faceLayers: closeRanges(faceLayers, facePos.length / 3),
+    edgeLayers: closeRanges(edgeLayers, edgePos.length / 3),
+  }
 }
 
 function buildSupportOverlay(issues, bb0, scale) {
@@ -586,13 +637,18 @@ function buildSupportOverlay(issues, bb0, scale) {
   for (const [x, y, z, kind] of issues) {
     buckets[kind === 0 ? 0 : 1].push([x, y, z])
   }
+  // layer-major, so each bucket has contiguous vertex runs per Y level
+  buckets[0].sort((a, b) => a[1] - b[1] || a[0] - b[0] || a[2] - b[2])
+  buckets[1].sort((a, b) => a[1] - b[1] || a[0] - b[0] || a[2] - b[2])
 
+  const parts = []
   for (const kind of [0, 1]) {
     const cells = buckets[kind]
     if (!cells.length) continue
     const color = SUPPORT_COLORS[kind]
     const floating = kind === 0
-    const { faces, edges } = buildSupportGeometry(cells, cx, cz, minY, scale, floating)
+    const { faces, edges, faceLayers, edgeLayers } =
+      buildSupportGeometry(cells, cx, cz, minY, scale, floating)
 
     const fill = new THREE.Mesh(faces, new THREE.MeshBasicMaterial({
       color,
@@ -609,14 +665,41 @@ function buildSupportOverlay(issues, bb0, scale) {
       depthTest: false,
       depthWrite: false,
     }))
+    fill.userData.layers = faceLayers
+    lines.userData.layers = edgeLayers
     fill.renderOrder = 20
     lines.renderOrder = 21
     fill.frustumCulled = false
     lines.frustumCulled = false
     group.add(fill)
     group.add(lines)
+    parts.push(fill, lines)
   }
+  group.userData.parts = parts
   return group
+}
+
+// Clip the support overlay to the same layer interval as the model.
+function applySupportSlice(low, high) {
+  const parts = currentSupport && currentSupport.userData.parts
+  if (!parts) return
+  for (const part of parts) {
+    const layers = part.userData.layers
+    if (!layers || !layers.length) continue
+    let first = null
+    let last = null
+    for (const layer of layers) {
+      if (first === null && layer.y >= low) first = layer
+      if (layer.y <= high) last = layer
+    }
+    if (!first || !last || last.y < first.y) {
+      part.geometry.setDrawRange(0, 0)
+      continue
+    }
+    const start = first.start
+    const end = last.start + last.count
+    part.geometry.setDrawRange(start, end - start)
+  }
 }
 
 function updateSupportSummary(issues) {
@@ -628,6 +711,302 @@ function updateSupportSummary(issues) {
   if (supportSummary) supportSummary.textContent = text
   if (supportCount) supportCount.textContent = `${floating} / ${overhang}`
   if (supportInfoItem) supportInfoItem.style.display = ''
+}
+
+// ---------- 分层切片 ----------
+// Minecraft Y is the three.js Y axis here (the mesh is built with the block's
+// y added to the vertex y and `placeModel` only scales/translates), so "layers"
+// are horizontal slabs and the rail runs top = highest Y.
+
+function setupSlice(header) {
+  const raw = Array.isArray(header?.layers) ? header.layers : []
+  const range = Array.isArray(header?.layerRange) ? header.layerRange : null
+
+  if (!raw.length || !range || range[1] < range[0]) {
+    sliceLayers = null
+    sliceRange = null
+    if (sliceRail) sliceRail.classList.remove('visible', 'full')
+    return
+  }
+
+  let start = 0
+  sliceLayers = raw.map(([y, count]) => {
+    const entry = [y, start, count]
+    start += count
+    return entry
+  })
+  // The region can be taller than the build; the rail should only span the
+  // layers that actually contain blocks.
+  sliceRange = [sliceLayers[0][0], sliceLayers[sliceLayers.length - 1][0]]
+  sliceLow = sliceRange[0]
+  sliceHigh = sliceRange[1]
+
+  if (sliceCapHigh) sliceCapHigh.textContent = 'Y ' + sliceRange[1]
+  if (sliceCapLow) sliceCapLow.textContent = 'Y ' + sliceRange[0]
+  if (sliceRail) sliceRail.classList.add('visible')
+  applySlice(sliceLow, sliceHigh)
+}
+
+// Map a world Y boundary onto the rail (0% = top).  The top edge of layer y is
+// y + 1, the bottom edge of the lowest layer is minY.
+function slicePct(y) {
+  const [lo, hi] = sliceRange
+  const total = Math.max(1, hi + 1 - lo)
+  return 100 * ((hi + 1) - y) / total
+}
+
+function applySlice(low, high) {
+  if (!sliceRange) return
+  const [lo, hi] = sliceRange
+  low = Math.max(lo, Math.min(low, high))
+  high = Math.min(hi, Math.max(low, high))
+  sliceLow = low
+  sliceHigh = high
+
+  const mesh = currentMesh && currentMesh.userData.mesh
+  if (mesh && sliceLayers && sliceLayers.length) {
+    let first = null
+    let last = null
+    for (const layer of sliceLayers) {
+      if (first === null && layer[0] >= low) first = layer
+      if (layer[0] <= high) last = layer
+    }
+    if (first && last && last[0] >= first[0]) {
+      const startVertex = first[1] * 3
+      const endVertex = (last[1] + last[2]) * 3
+      mesh.geometry.setDrawRange(startVertex, endVertex - startVertex)
+    } else {
+      mesh.geometry.setDrawRange(0, 0)
+    }
+  }
+
+  applySupportSlice(low, high)
+
+  // keep the grid/ground under the visible slab, so a slice does not look like
+  // it is hovering in mid-air
+  const frame = currentMesh && currentMesh.userData.sliceFrame
+  if (frame) {
+    const y = Math.max(0, (sliceLow - frame.minY) * frame.scale)
+    gridHelper.position.y = y
+    ground.position.y = y - 0.005
+  }
+
+  updateSliceUI()
+}
+
+function updateSliceUI() {
+  if (!sliceRange) return
+  const top = slicePct(sliceHigh + 1)
+  const bottom = slicePct(sliceLow)
+  if (sliceHandleHigh) sliceHandleHigh.style.top = top + '%'
+  if (sliceHandleLow) sliceHandleLow.style.top = bottom + '%'
+  if (sliceBand) {
+    sliceBand.style.top = top + '%'
+    sliceBand.style.height = Math.max(0, bottom - top) + '%'
+  }
+  if (sliceTip) sliceTip.style.top = ((top + bottom) / 2) + '%'
+
+  const isFull = sliceLow <= sliceRange[0] && sliceHigh >= sliceRange[1]
+  if (sliceRail) sliceRail.classList.toggle('full', isFull)
+  if (sliceTip) {
+    sliceTip.textContent = t('sliceTip')
+      .replace('{low}', String(sliceLow))
+      .replace('{high}', String(sliceHigh))
+      .replace('{n}', String(sliceHigh - sliceLow + 1))
+  }
+  syncAdvInputs()
+  updateAdvInfo()
+}
+
+function resetSlice() {
+  if (!sliceRange) return
+  applySlice(sliceRange[0], sliceRange[1])
+}
+
+function initSliceRail() {
+  if (!sliceTrack || !sliceRail) return
+  let drag = null
+
+  const boundaryAt = (ev) => {
+    const rect = sliceTrack.getBoundingClientRect()
+    const pos = Math.min(1, Math.max(0, (ev.clientY - rect.top) / Math.max(1, rect.height)))
+    const [lo, hi] = sliceRange
+    return Math.round((hi + 1) - pos * (hi + 1 - lo))
+  }
+
+  const begin = (mode, ev) => {
+    if (!sliceRange) return
+    ev.preventDefault()
+    ev.stopPropagation()
+    drag = { mode, from: boundaryAt(ev), low: sliceLow, high: sliceHigh }
+    if (ev.currentTarget.setPointerCapture) ev.currentTarget.setPointerCapture(ev.pointerId)
+  }
+
+  if (sliceHandleLow) sliceHandleLow.addEventListener('pointerdown', (ev) => begin('low', ev))
+  if (sliceHandleHigh) sliceHandleHigh.addEventListener('pointerdown', (ev) => begin('high', ev))
+  if (sliceBand) sliceBand.addEventListener('pointerdown', (ev) => begin('band', ev))
+
+  // clicking the bare track jumps the closer boundary to the click, and the
+  // same press keeps dragging it
+  sliceTrack.addEventListener('pointerdown', (ev) => {
+    if (!sliceRange || ev.target !== sliceTrack) return
+    const y = boundaryAt(ev)
+    const dLow = Math.abs(y - sliceLow)
+    const dHigh = Math.abs(y - (sliceHigh + 1))
+    const mode = dLow <= dHigh ? 'low' : 'high'
+    begin(mode, ev)
+    if (mode === 'low') applySlice(Math.min(y, sliceHigh), sliceHigh)
+    else applySlice(sliceLow, Math.max(y - 1, sliceLow))
+  })
+
+  window.addEventListener('pointermove', (ev) => {
+    if (!drag || !sliceRange) return
+    const y = boundaryAt(ev)
+    if (drag.mode === 'low') {
+      applySlice(Math.min(y, sliceHigh), sliceHigh)
+    } else if (drag.mode === 'high') {
+      // the upper handle rides on the boundary *above* the last visible layer
+      applySlice(sliceLow, Math.max(y - 1, sliceLow))
+    } else {
+      const span = drag.high - drag.low
+      let low = drag.low + (y - drag.from)
+      let high = drag.high + (y - drag.from)
+      if (low < sliceRange[0]) { low = sliceRange[0]; high = low + span }
+      if (high > sliceRange[1]) { high = sliceRange[1]; low = high - span }
+      applySlice(low, high)
+    }
+  })
+
+  const end = () => { drag = null }
+  window.addEventListener('pointerup', end)
+  window.addEventListener('pointercancel', end)
+
+  sliceTrack.addEventListener('dblclick', resetSlice)
+  if (btnSliceReset) btnSliceReset.addEventListener('click', resetSlice)
+}
+
+// ---------- 高级导出（按层范围）----------
+// The advanced export shares the slice range with the rail: what you see is
+// what you export.  The top bar download buttons keep exporting the full model.
+let advMinInput = null
+let advMaxInput = null
+let advInfo = null
+let rangeStatus = null
+
+function initAdvExport() {
+  advMinInput = document.getElementById('exportLayerMin')
+  advMaxInput = document.getElementById('exportLayerMax')
+  advInfo = document.getElementById('exportLayerInfo')
+  rangeStatus = document.getElementById('rangeStatus')
+
+  const commit = () => {
+    if (!sliceRange) return
+    const low = parseInt(advMinInput?.value, 10)
+    const high = parseInt(advMaxInput?.value, 10)
+    applySlice(
+      Number.isFinite(low) ? low : sliceRange[0],
+      Number.isFinite(high) ? high : sliceRange[1],
+    )
+  }
+  if (advMinInput) advMinInput.addEventListener('change', commit)
+  if (advMaxInput) advMaxInput.addEventListener('change', commit)
+
+  const btnReset = document.getElementById('btnRangeReset')
+  if (btnReset) btnReset.addEventListener('click', resetSlice)
+
+  const btnStl = document.getElementById('btnExportRangeStl')
+  if (btnStl) btnStl.addEventListener('click', () => exportLayerRange('stl'))
+  const btn3mf = document.getElementById('btnExportRange3mf')
+  if (btn3mf) btn3mf.addEventListener('click', () => exportLayerRange('3mf'))
+}
+
+function syncAdvInputs() {
+  if (!sliceRange) return
+  if (advMinInput) advMinInput.value = sliceLow
+  if (advMaxInput) advMaxInput.value = sliceHigh
+}
+
+function resetAdvExport() {
+  if (advMinInput) advMinInput.value = ''
+  if (advMaxInput) advMaxInput.value = ''
+  if (advInfo) advInfo.textContent = '-'
+  if (rangeStatus) { rangeStatus.textContent = ''; rangeStatus.className = 'status' }
+}
+
+function currentRange() {
+  if (!sliceRange) return null
+  const isFull = sliceLow <= sliceRange[0] && sliceHigh >= sliceRange[1]
+  return { low: sliceLow, high: sliceHigh, layers: sliceHigh - sliceLow + 1, full: isFull }
+}
+
+function updateAdvInfo() {
+  if (!advInfo || !sliceRange) return
+  const r = currentRange()
+  if (!r) { advInfo.textContent = '-'; return }
+  const mm = (r.layers * (Number(unitMm) || 10)).toFixed(1)
+  advInfo.textContent = t('rangeInfo')
+    .replace('{low}', String(r.low))
+    .replace('{high}', String(r.high))
+    .replace('{n}', String(r.layers))
+    .replace('{mm}', mm)
+}
+
+async function exportLayerRange(kind) {
+  if (!currentFile) {
+    alert(t('errNoModel'))
+    return
+  }
+  const r = currentRange()
+  const form = new FormData()
+  form.append('file', currentFile)
+  if (r && !r.full) {
+    form.append('layer_min', String(r.low))
+    form.append('layer_max', String(r.high))
+  }
+  seatField(form)
+
+  const url = kind === '3mf' ? '/api/export/3mf' : '/convert'
+  const ext = kind === '3mf' ? '.3mf' : '.stl'
+  if (rangeStatus) {
+    rangeStatus.textContent = t('exporting')
+    rangeStatus.className = 'status'
+  }
+  setLoading(true)
+  try {
+    const resp = await fetch(url, { method: 'POST', body: form })
+    if (!resp.ok) {
+      const text = await resp.text()
+      let message = text
+      try {
+        const parsed = JSON.parse(text)
+        message = parsed.error || text
+      } catch (err) { /* plain text response */ }
+      if (message === 'empty_layer_range') message = t('errEmptyRange')
+      throw new Error(message)
+    }
+    const blob = await resp.blob()
+    const suffix = (r && !r.full) ? `_y${r.low}-${r.high}` : ''
+    const downloadName = currentFile.name.replace(/\.litematic$/i, suffix + ext)
+    const objUrl = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = objUrl
+    a.download = downloadName
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(objUrl)
+    if (rangeStatus) {
+      rangeStatus.textContent = `${t('exported')} · ${downloadName}`
+      rangeStatus.className = 'status ok'
+    }
+  } catch (err) {
+    if (rangeStatus) {
+      rangeStatus.textContent = err.message
+      rangeStatus.className = 'status warn'
+    }
+  } finally {
+    setLoading(false)
+  }
 }
 
 // ---------- 导出比例 ----------
@@ -647,6 +1026,7 @@ function updatePrintSize() {
   const hint = t('ratioHint').replace('{mm}', String(mm)).replace('{scale}', String(ratio))
   printSizeText.textContent =
     `${w.toFixed(1)} × ${h.toFixed(1)} × ${d.toFixed(1)} mm  ·  ${hint}`
+  updateAdvInfo()
 }
 
 function blobToImage(bytes) {  return new Promise((resolve, reject) => {
@@ -841,6 +1221,11 @@ function initSettingsPanel() {
     })
   }
 
+  // the cached STL behind the download button was generated with the old
+  // seating setting, so regenerate it when the toggle flips
+  const seatToggle = document.getElementById('setSeatBed')
+  if (seatToggle) seatToggle.addEventListener('change', () => { refreshStl() })
+
   document.querySelectorAll('.mode-btn').forEach(btn => {
     btn.addEventListener('click', () => setMode(btn.dataset.mode))
   })
@@ -973,6 +1358,13 @@ function setLoading(on) {
   loadingOverlay.style.display = on ? 'flex' : 'none'
 }
 
+// Every export drops the part onto Y = 0 unless the user opts out, so slicers
+// never see a model floating at its schematic height.
+function seatField(form) {
+  const el = document.getElementById('setSeatBed')
+  if (el && !el.checked) form.append('seat', '0')
+}
+
 async function uploadLitematic(file) {
   setLoading(true)
   try {
@@ -999,6 +1391,7 @@ async function uploadLitematic(file) {
       // also keep a plain STL for the download button
       const stlForm = new FormData()
       stlForm.append('file', file)
+      seatField(stlForm)
       const stlResp = await fetch('/convert', { method: 'POST', body: stlForm })
       if (stlResp.ok) {
         currentStlData = await stlResp.blob()
@@ -1007,6 +1400,7 @@ async function uploadLitematic(file) {
       return
     }
 
+    seatField(formData)
     const resp = await fetch('/convert', { method: 'POST', body: formData })
     if (!resp.ok) {
       const text = await resp.text()
@@ -1056,6 +1450,7 @@ btnDownload3mf.addEventListener('click', async () => {
   try {
     const formData = new FormData()
     formData.append('file', currentFile)
+    seatField(formData)
     const resp = await fetch('/api/export/3mf', { method: 'POST', body: formData })
     if (!resp.ok) {
       const text = await resp.text()
@@ -1168,6 +1563,8 @@ btnLang.addEventListener('click', () => {
   btnTheme.textContent = isDark ? t('themeLight') : t('themeDark')
   btnLightMode.textContent = isPointLightMode ? t('lightPoint') : t('lightAmbient')
   setMode(currentMode)
+  updateSliceUI()
+  updateAdvInfo()
 })
 
 // ---------- Minecraft 配置 ----------
@@ -1276,6 +1673,7 @@ async function refreshStl() {
   try {
     const form = new FormData()
     form.append('file', currentFile)
+    seatField(form)
     const resp = await fetch('/convert', { method: 'POST', body: form })
     if (resp.ok) {
       currentStlData = await resp.blob()
@@ -1375,6 +1773,8 @@ animate()
 
 // ---------- 启动 ----------
 initSettingsPanel()
+initSliceRail()
+initAdvExport()
 setLightMode(true)
 setMode('plain')
 loadMcConfig()
@@ -1391,5 +1791,11 @@ window.__l2s = {
   get material() { return currentMaterial },
   get mode() { return currentMode },
   get materials() { return currentMaterials },
+  get sliceRange() { return sliceRange },
+  get sliceBounds() { return [sliceLow, sliceHigh] },
+  get sliceLayers() { return sliceLayers },
+  get support() { return currentSupport },
+  applySlice,
+  resetSlice,
   settings,
 }

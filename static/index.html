@@ -61,6 +61,19 @@
           <div class="spinner"></div>
           <span data-i18n="loading">加载中...</span>
         </div>
+
+        <!-- 分层切片滑杆：右侧贯穿视口，上下两个滑杆设定闭区间层范围 -->
+        <div class="slice-rail" id="sliceRail">
+          <span class="slice-cap" id="sliceCapHigh">-</span>
+          <div class="slice-track" id="sliceTrack" data-i18n-title="sliceDragHint">
+            <div class="slice-band" id="sliceBand"></div>
+            <div class="slice-handle" id="sliceHandleHigh"></div>
+            <div class="slice-handle" id="sliceHandleLow"></div>
+            <div class="slice-tip" id="sliceTip">-</div>
+          </div>
+          <span class="slice-cap" id="sliceCapLow">-</span>
+          <button class="slice-reset" id="btnSliceReset" data-i18n-title="sliceReset">⟳</button>
+        </div>
       </div>
 
       <aside class="settings-panel" id="settingsPanel">
@@ -163,10 +176,37 @@
               <label data-i18n="printSize">打印尺寸</label>
               <p class="hint" id="printSizeText">-</p>
             </div>
+            <div class="toggle-row">
+              <label data-i18n="seatBed">导出时吸附热床 (Y 归零)</label>
+              <input type="checkbox" id="setSeatBed" checked>
+            </div>
+            <p class="hint" data-i18n="seatHint">分层导出会把最低层落到 0，切片软件才认作可打印的独立部件。</p>
             <div class="panel-actions">
               <button class="btn btn-primary" id="btnApplyScale" data-i18n="applyScale">应用并重新导出</button>
               <span class="status" id="scaleStatus"></span>
             </div>
+          </section>
+
+          <section class="panel-section">
+            <h3 data-i18n="advExport">高级导出</h3>
+            <p class="hint" data-i18n="advExportHint">只导出闭区间内的层，用于打印局部或分段验证；与右侧切片滑杆联动。</p>
+            <div class="layer-range">
+              <div class="field">
+                <label data-i18n="layerFrom">起始层 Y</label>
+                <input type="number" id="exportLayerMin" step="1" spellcheck="false" placeholder="min">
+              </div>
+              <div class="field">
+                <label data-i18n="layerTo">结束层 Y</label>
+                <input type="number" id="exportLayerMax" step="1" spellcheck="false" placeholder="max">
+              </div>
+            </div>
+            <p class="hint" id="exportLayerInfo">-</p>
+            <div class="panel-actions wrap">
+              <button class="btn btn-success btn-sm" id="btnExportRangeStl" data-i18n="exportRangeStl">导出该范围 STL</button>
+              <button class="btn btn-success btn-sm" id="btnExportRange3mf" data-i18n="exportRange3mf">导出该范围 3MF</button>
+              <button class="btn btn-ghost btn-sm" id="btnRangeReset" data-i18n="sliceReset">显示全部层</button>
+            </div>
+            <span class="status" id="rangeStatus"></span>
           </section>
 
           <section class="panel-section">
