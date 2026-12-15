@@ -4,7 +4,7 @@
 
 ## 功能特性
 
-- **转换** `.litematic` 文件为二进制 `.stl` 格式
+- **转换** `.litematic` / `.schematic` / `.schem` 文件为二进制 `.stl` 格式（含旧版 WorldEdit 创世神蓝图）
 - **预览** 在交互式 3D 查看器中预览模型（旋转 / 缩放 / 平移）
 - **三种显示模式** – 纯色 / 方块色（一种方块一种颜色）/ MC 贴图（还原游戏内材质）
 - **彩色导出** – 导出带颜色的 `.3mf` 文件（3D 打印彩色打印的事实标准）
@@ -25,7 +25,7 @@
 
 本工程由两部分组成：
 
-- **后端**（`server.py`）– 一个 Flask 服务器，使用 `litemapy` 读取 Litematica 原理图文件，将可识别的方块转换为三角面片网格，并输出二进制 STL 文件。
+- **后端**（`server.py`）– 一个 Flask 服务器，使用 `litemapy` 读取 Litematica 原理图文件、`schematic_io.py` 读取 WorldEdit 蓝图，将可识别的方块转换为三角面片网格，并输出二进制 STL 文件。
 - **前端**（`static/`）– 基于 Three.js 的 3D 查看器，在浏览器中渲染 STL，支持完整的光照、阴影和轨道控制。
 
 ### 支持的方块
@@ -53,6 +53,29 @@
 - `block_geometry.py` – 方块 ID 到几何类别的映射
 
 两者均由 Minecraft 1.21.11 客户端 jar 中的官方模型自动生成。
+
+### WorldEdit 蓝图（`.schematic` / `.schem`）
+
+上传按钮同样接受旧版 WorldEdit / 创世神蓝图的两种布局，按 NBT 根结构自动区分，不看扩展名：
+
+| 布局 | 来源 | 存储方式 |
+|------|------|----------|
+| 经典（classic） | MCEdit / WorldEdit ≤ 6，Minecraft ≤ 1.12 | `Blocks` 数字 ID 字节数组 + `Data` 元数据字节数组（可带 `AddBlocks` 高位半字节） |
+| Sponge v1/v2/v3 | WorldEdit 7+ / FAWE，也常写作 `.schem` | `Palette` 状态字符串 + `BlockData` 变长整数流（v3 嵌在 `Blocks` 里） |
+
+经典 ID 表（`legacy_blocks.py`，1682 条）取自 WorldEdit 的 `legacy.json`（同为 GPL-3.0），
+是 Minecraft 官方扁平化数据的再发布，因此**朝向不用猜**：楼梯的 facing/half、台阶的
+上下、原木与石英柱的轴向、门的 facing/hinge/open、活板门的上下开合、羊毛/陶瓦的颜色
+一步到位。旧格式没存的两样东西在这里重建：
+
+- **栅栏 / 玻璃板 / 墙的连接方向**：按邻居是否为实心立方体或同类细方块计算四边
+- **楼梯的拐角形状**始终是 `shape=straight`（原版运行时按相邻楼梯推导，经典蓝图与
+  Sponge v2 都不存），四分之一转角楼梯看起来会像直梯
+
+体积保护：单次请求超过 **3000 万格**或 **150 万非空方块**会被拒绝并返回 HTTP 413
+`{"error":"schematic_too_large","cells":…,"blocks":…,"maxCells":…,"maxBlocks":…}`，
+界面弹出提示，不会卡死服务或拖垮标签页。请求带 `layer_min` / `layer_max` 时按所选闭区间
+计体积，经典格式只解码这一段（Sponge 的变长整数流不能随机访问，体积判定按整图）。
 
 ### 兼容转换工具产出的 litematic
 
@@ -174,20 +197,20 @@ STL 与 3MF 都按 **毫米** 输出，`config.ini` 中的 `export.unit_mm`（�
 
 ### API 接口
 
-**POST** `/convert` – 上传 `.litematic` 文件并返回二进制 `.stl` 响应。
+**POST** `/convert` – 上传原理图（`.litematic` / `.schematic` / `.schem`）并返回二进制 `.stl` 响应。
 
 - 请求：`multipart/form-data`，字段名为 `file`
 - 可选：`layer_min` / `layer_max` 为闭区间层范围，`seat=0` 关闭吸附热床（默认吸附）
 - 响应：`application/octet-stream`（二进制 STL，单位毫米）
 
-**POST** `/api/mesh` – 上传 `.litematic` 文件并返回带材质与 UV 的网格 zip。
+**POST** `/api/mesh` – 上传原理图并返回带材质与 UV 的网格 zip。
 
 - 请求：`multipart/form-data`，字段名为 `file`
 - 响应：`application/zip`，内含 `mesh.bin`（顶点/法线/UV/面索引 + 支撑标记）与 `atlas.png`（贴图图集）
 - `mesh.bin` 尾部可选追加：`uint32 条数` + 每条 `int32 x, y, z, kind`（kind 0=浮空，1=悬垂）
 - 头部 JSON 含 `layers: [[y, 三角形数], ...]`（按 Y 升序）与 `layerRange: [最低层, 最高层]`
 
-**POST** `/api/export/3mf` – 上传 `.litematic` 文件并返回彩色 `.3mf` 文件。
+**POST** `/api/export/3mf` – 上传原理图并返回彩色 `.3mf` 文件。
 
 - 请求：`multipart/form-data`，字段名为 `file`
 - 可选：`layer_min` / `layer_max` / `seat=0`，含义同上
@@ -215,6 +238,8 @@ litematic2stl/
 ├── model_geometry.py      # 官方模型 → 逐面几何 + UV
 ├── mesh_builder.py        # 网格二进制编码
 ├── litematic_compat.py    # 宽松的 litematic 读取（兼容转换工具产出）
+├── schematic_io.py        # WorldEdit 蓝图读取（经典数字 ID / Sponge 调色板）
+├── legacy_blocks.py       # 旧版 id:meta → 现代方块状态表（1682 条）
 ├── threemf.py             # 3MF 彩色导出
 ├── support_check.py       # 浮空 / 悬垂方块检测
 ├── block_geometry.py      # 方块 ID → 几何类别
@@ -268,6 +293,9 @@ Bambu Studio 确实自带 OpenCASCADE（`TKSTEP.dll` / `TKXDESTEP.dll`），能�
 
 - **[vue3-mcpixelart](https://github.com/TgkRuobin/vue3-mcpixelart)** by [TgkRuobin](https://github.com/TgkRuobin) 
   - Inspired the web preview page.
+
+- **旧版方块映射数据** 来自 [WorldEdit](https://github.com/EngineHub/WorldEdit) 的
+  `legacy.json`（GPL-3.0），由 Minecraft 官方扁平化数据生成。
 
 特别感谢开源社区的宝贵见解。
 

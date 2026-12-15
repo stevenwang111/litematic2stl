@@ -260,14 +260,17 @@ def build_colored_mesh(filepath, resolver=None, with_support=False,
     ``None`` leaves that end open.  Support analysis always runs on whatever was
     kept, which is the full model in practice.
     """
-    from litematic_compat import load_schematic
+    from schematic_io import EmptyRange, load_schematic
     from block_geometry import block_family
 
     resolver = resolver or get_resolver()
     if resolver is None:
         return None
 
-    schem = load_schematic(filepath)
+    try:
+        schem = load_schematic(filepath, y_min=y_min, y_max=y_max)
+    except EmptyRange:
+        return None
     regions = list(schem.regions.values())
     if not regions:
         return None

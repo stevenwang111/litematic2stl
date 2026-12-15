@@ -982,11 +982,12 @@ async function exportLayerRange(kind) {
         message = parsed.error || text
       } catch (err) { /* plain text response */ }
       if (message === 'empty_layer_range') message = t('errEmptyRange')
+      if (message === 'schematic_too_large') message = t('errTooLarge')
       throw new Error(message)
     }
     const blob = await resp.blob()
     const suffix = (r && !r.full) ? `_y${r.low}-${r.high}` : ''
-    const downloadName = currentFile.name.replace(/\.litematic$/i, suffix + ext)
+    const downloadName = modelStem(currentFile.name) + suffix + ext
     const objUrl = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = objUrl
@@ -1370,6 +1371,24 @@ function triangleCount() {
   return pos ? pos.count / 3 : 0
 }
 
+// .litematic and both .schematic flavours all become a model the same way.
+const BLUEPRINT_RE = /\.(litematic|schematic|schem)$/i
+
+function modelStem(name) {
+  return name.replace(BLUEPRINT_RE, '')
+}
+
+// Error bodies from the backend are JSON ({"error": "..."}) or plain text.
+async function errorCode(resp) {
+  const text = await resp.text()
+  try {
+    const parsed = JSON.parse(text)
+    return parsed.error || text
+  } catch (err) {
+    return text
+  }
+}
+
 // Every export drops the part onto Y = 0 unless the user opts out, so slicers
 // never see a model floating at its schematic height.
 function seatField(form) {
@@ -1396,9 +1415,15 @@ async function uploadLitematic(file) {
       meshResp = null
     }
 
+    if (meshResp && !meshResp.ok) {
+      const code = await errorCode(meshResp)
+      if (code === 'schematic_too_large') throw new Error(code)
+      meshResp = null        // any other failure: fall back to the plain STL
+    }
+
     if (meshResp && meshResp.ok) {
       const zipBlob = await meshResp.blob()
-      const name = file.name.replace(/\.litematic$/i, '.stl')
+      const name = modelStem(file.name) + '.stl'
       await loadMesh(await zipBlob.arrayBuffer(), name)
       currentStlName = name
       // Fetching the plain STL up front keeps the download button instant, but
@@ -1412,15 +1437,15 @@ async function uploadLitematic(file) {
     seatField(formData)
     const resp = await fetch('/convert', { method: 'POST', body: formData })
     if (!resp.ok) {
-      const text = await resp.text()
-      throw new Error(text)
+      throw new Error(await errorCode(resp))
     }
     const blob = await resp.blob()
     currentStlData = blob
-    currentStlName = file.name.replace(/\.litematic$/i, '.stl')
+    currentStlName = modelStem(file.name) + '.stl'
     loadSTL(await blob.arrayBuffer(), currentStlName)
   } catch (err) {
-    alert(t('errLitematic') + err.message)
+    const message = err.message === 'schematic_too_large' ? t('errTooLarge') : err.message
+    alert(t('errLitematic') + message)
   } finally {
     setLoading(false)
   }
@@ -1464,20 +1489,20 @@ btnDownload3mf.addEventListener('click', async () => {
     seatField(formData)
     const resp = await fetch('/api/export/3mf', { method: 'POST', body: formData })
     if (!resp.ok) {
-      const text = await resp.text()
-      throw new Error(text)
+      throw new Error(await errorCode(resp))
     }
     const blob = await resp.blob()
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = currentFile.name.replace(/\.litematic$/i, '.3mf')
+    a.download = modelStem(currentFile.name) + '.3mf'
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
     URL.revokeObjectURL(url)
   } catch (err) {
-    alert(t('errLitematic') + err.message)
+    const message = err.message === 'schematic_too_large' ? t('errTooLarge') : err.message
+    alert(t('errLitematic') + message)
   } finally {
     setLoading(false)
   }
@@ -1523,7 +1548,7 @@ wrap.addEventListener('drop', e => {
       }
     }
     reader.readAsArrayBuffer(file)
-  } else if (file.name.toLowerCase().endsWith('.litematic')) {
+  } else if (BLUEPRINT_RE.test(file.name)) {
     currentFile = file
     uploadLitematic(file)
   } else {
@@ -1689,7 +1714,7 @@ async function refreshStl(file) {
     const resp = await fetch('/convert', { method: 'POST', body: form })
     if (resp.ok) {
       currentStlData = await resp.blob()
-      currentStlName = source.name.replace(/\.litematic$/i, '.stl')
+      currentStlName = modelStem(source.name) + '.stl'
     }
   } finally {
     setLoading(false)

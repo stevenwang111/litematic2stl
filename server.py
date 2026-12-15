@@ -6,7 +6,8 @@ import struct
 import tempfile
 from array import array
 from flask import Flask, request, send_file, jsonify, make_response
-from litematic_compat import load_schematic
+from schematic_io import (MAX_BLOCKS, MAX_CELLS, SchematicTooLarge,
+                          load_schematic)
 from stairs_geometry import STAIR_BASE_MODELS, STAIR_VARIANTS
 from block_geometry import block_family
 import config_store
@@ -357,7 +358,7 @@ def litematic_to_stl(filepath, y_min=None, y_max=None, seat=True):
     ``seat`` drops the lowest exported layer onto Y = 0 so the part prints on
     the plate instead of hovering at its schematic height.
     """
-    schem = load_schematic(filepath)
+    schem = load_schematic(filepath, y_min=y_min, y_max=y_max)
 
     entries = []
     skipped = {}
@@ -501,6 +502,17 @@ def _floats_to_bytes(values):
     return struct.pack('<%df' % len(values), *values)
 
 
+def _too_large_response(exc):
+    """413 for a blueprint beyond what the mesh pipeline can preview."""
+    return jsonify({
+        'error': 'schematic_too_large',
+        'cells': exc.cells,
+        'blocks': exc.blocks,
+        'maxCells': MAX_CELLS,
+        'maxBlocks': MAX_BLOCKS,
+    }), 413
+
+
 def _uints_to_bytes(values):
     """Little-endian uint32 bytes; see :func:`_floats_to_bytes`."""
     if isinstance(values, array) and sys.byteorder == 'little':
@@ -523,7 +535,10 @@ def api_mesh():
     temp_path = os.path.join(tempfile.gettempdir(), 'litematic_mesh_' + file.filename)
     file.save(temp_path)
     try:
-        data = render_service.build_colored_mesh(temp_path, with_support=True)
+        try:
+            data = render_service.build_colored_mesh(temp_path, with_support=True)
+        except SchematicTooLarge as exc:
+            return _too_large_response(exc)
         if data is None:
             return jsonify({'error': 'conversion_failed'}), 500
         positions = data['positions']
@@ -634,7 +649,10 @@ def api_export_3mf():
     temp_path = os.path.join(tempfile.gettempdir(), 'litematic_3mf_' + file.filename)
     file.save(temp_path)
     try:
-        data = render_service.export_3mf(temp_path, low, high, seat=seat)
+        try:
+            data = render_service.export_3mf(temp_path, low, high, seat=seat)
+        except SchematicTooLarge as exc:
+            return _too_large_response(exc)
     finally:
         os.remove(temp_path)
     if data is None:
@@ -666,6 +684,8 @@ def convert():
         set_unit_scale(config_store.unit_mm())
         try:
             stl_data = litematic_to_stl(temp_path, low, high, seat=seat)
+        except SchematicTooLarge as exc:
+            return _too_large_response(exc)
         except ValueError:
             return jsonify({'error': 'empty_layer_range'}), 400
         stem = os.path.splitext(file.filename)[0]

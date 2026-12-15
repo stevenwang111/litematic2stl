@@ -4,7 +4,7 @@ Convert Minecraft Litematica schematics to 3D-printable STL files with a live 3D
 
 ## Features
 
-- **Convert** `.litematic` files to binary `.stl` format
+- **Convert** `.litematic` / `.schematic` / `.schem` files to binary `.stl` format (old WorldEdit blueprints included)
 - **Preview** models in an interactive 3D viewer (rotate / zoom / pan)
 - **Three display modes** – solid / block colour (one colour per block type) / MC textures (original in-game materials)
 - **Coloured export** – export `.3mf` files with per-face colour materials (the de-facto standard for colour 3D printing)
@@ -25,7 +25,7 @@ Convert Minecraft Litematica schematics to 3D-printable STL files with a live 3D
 
 The project consists of two parts:
 
-- **Backend** (`server.py`) – A Flask server that reads Litematica schematic files using `litemapy`, converts recognized blocks into triangular mesh geometry, and outputs a binary STL file.
+- **Backend** (`server.py`) – A Flask server that reads Litematica schematics with `litemapy` and WorldEdit blueprints with `schematic_io.py`, converts recognized blocks into triangular mesh geometry, and outputs a binary STL file.
 - **Frontend** (`static/`) – A Three.js-based 3D viewer that renders the STL in the browser with full lighting, shadow, and orbit controls.
 
 ### Supported Blocks
@@ -57,6 +57,37 @@ Geometry data:
 - `block_geometry.py` – mapping from block id to geometry category
 
 Both are auto-generated from the official Minecraft 1.21.11 client jar.
+
+### WorldEdit blueprints (`.schematic` / `.schem`)
+
+The upload button also accepts old WorldEdit blueprints in either layout; the
+NBT root decides which, the extension is not trusted:
+
+| Layout | Origin | Storage |
+|--------|--------|---------|
+| classic | MCEdit / WorldEdit <= 6, Minecraft <= 1.12 | `Blocks` numeric-id byte array + `Data` metadata byte array (plus optional `AddBlocks` high nibbles) |
+| Sponge v1/v2/v3 | WorldEdit 7+ / FAWE, often saved as `.schem` | `Palette` of state strings + varint `BlockData` stream (v3 nests it in `Blocks`) |
+
+The legacy id table (`legacy_blocks.py`, 1682 rows) comes from WorldEdit's
+`legacy.json` (GPL-3.0, the same licence), a republished dump of Minecraft's own
+flattening data, so **orientation is not guessed**: stair facing/half, slab
+top/bottom, log and quartz-pillar axes, door facing/hinge/open, trapdoor
+half/open and wool/terracotta colours all carry over. Two things the old format
+never stored are reconstructed here:
+
+- **fence / pane / wall connections**: each of the four sides is decided from
+  whether the neighbour is a solid cube or a matching thin block
+- **stair corners** stay `shape=straight` (vanilla derived inner/outer shapes
+  from neighbouring stairs at runtime and neither classic nor Sponge v2 stores
+  them), so quarter-turn stairs look straight
+
+Size guard: a request over **30M cells** or **1.5M non-empty blocks** is
+refused with HTTP 413
+`{"error":"schematic_too_large","cells":...,"blocks":...,"maxCells":...,"maxBlocks":...}`
+and the UI shows a hint instead of hanging the server or killing the tab. When
+`layer_min` / `layer_max` are given the limit is applied to that closed range:
+classic files decode only the slice (Sponge's varint stream has no random
+access, so its check uses the whole file).
 
 ### Blueprints produced by converters
 
@@ -215,19 +246,19 @@ original coordinates.
 
 ### API Endpoints
 
-**POST** `/convert` – Upload a `.litematic` file and receive a binary `.stl` response.
+**POST** `/convert` – Upload a schematic (`.litematic` / `.schematic` / `.schem`) and receive a binary `.stl` response.
 
 - Request: `multipart/form-data` with field name `file`
 - Optional: `layer_min` / `layer_max` (closed layer interval), `seat=0` to keep the schematic height (seating is on by default)
 - Response: `application/octet-stream` (binary STL, millimetres)
 
-**POST** `/api/mesh` – Upload a `.litematic` file and receive a zipped textured mesh.
+**POST** `/api/mesh` – Upload a schematic and receive a zipped textured mesh.
 
 - Request: `multipart/form-data` with field name `file`
 - Response: `application/zip` containing `mesh.bin` (positions / normals / UVs / face indices) and `atlas.png`
 - The JSON header carries `layers: [[y, triangles], ...]` (ascending) and `layerRange: [lowest, highest]`
 
-**POST** `/api/export/3mf` – Upload a `.litematic` file and receive a coloured `.3mf`.
+**POST** `/api/export/3mf` – Upload a schematic and receive a coloured `.3mf`.
 
 - Request: `multipart/form-data` with field name `file`
 - Optional: `layer_min` / `layer_max` / `seat=0`, as above
@@ -255,6 +286,8 @@ litematic2stl/
 ├── model_geometry.py      # official models → per-face geometry + UVs
 ├── mesh_builder.py        # mesh binary encoding
 ├── litematic_compat.py    # tolerant litematic loader (converter output)
+├── schematic_io.py        # WorldEdit blueprint loader (legacy ids / Sponge palette)
+├── legacy_blocks.py       # legacy id:meta -> modern block state table (1682 rows)
 ├── threemf.py             # coloured 3MF writer
 ├── block_geometry.py      # block id → geometry family
 ├── stairs_geometry.py     # stair models and rotation parameters
@@ -308,6 +341,9 @@ into the web service. Not worth it today.
 
 - **[vue3-mcpixelart](https://github.com/TgkRuobin/vue3-mcpixelart)** by [TgkRuobin](https://github.com/TgkRuobin) 
   - Inspired the web preview page.
+
+- **Legacy block mapping data** from [WorldEdit](https://github.com/EngineHub/WorldEdit)'s
+  `legacy.json` (GPL-3.0), generated from Minecraft's official flattening data.
 
 Special thanks to the open-source community for their invaluable insights.
 
