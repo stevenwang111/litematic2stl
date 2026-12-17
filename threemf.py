@@ -69,7 +69,8 @@ def _hex(color):
     return '#%02X%02X%02X' % (r, g, b)
 
 
-def build_3mf(positions, uvs, faces, materials, name='model', scale=10.0):
+def build_3mf(positions, uvs, faces, materials, name='model', scale=10.0,
+              stats=None):
     """Return the bytes of a 3MF file.
 
     positions : flat list of floats, 3 per vertex
@@ -78,6 +79,7 @@ def build_3mf(positions, uvs, faces, materials, name='model', scale=10.0):
     faces     : list of material indices, one per triangle
     materials : list of dicts with 'name' and 'color' (r, g, b)
     scale     : millimetres per block (the file declares millimeter units)
+    stats     : optional dict filled with the written vertex/triangle counts
     """
     scale = float(scale)
 
@@ -106,6 +108,9 @@ def build_3mf(positions, uvs, faces, materials, name='model', scale=10.0):
 
     if not triangles:
         raise ValueError('nothing to export: the mesh has no triangles')
+    if stats is not None:
+        stats['vertexCount'] = len(unique)
+        stats['triangleCount'] = len(triangles)
 
     root = ET.Element('{%s}model' % CORE_NS)
     root.set('unit', 'millimeter')

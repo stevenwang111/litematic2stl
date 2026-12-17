@@ -1,5 +1,9 @@
 # Litematica to STL
 
+Change language to [Chinese](./README_zh_cn.md)
+
+The author is modify readme.For a better experience, go to [Human_Chinese](./README_zh_cn_human.md)
+
 Convert Minecraft Litematica schematics to 3D-printable STL files with a live 3D preview.
 
 ## Features
@@ -10,11 +14,20 @@ Convert Minecraft Litematica schematics to 3D-printable STL files with a live 3D
 - **Coloured export** – export `.3mf` files with per-face colour materials (the de-facto standard for colour 3D printing)
 - **Support check** – finds blocks that **float** (not connected to the lowest layer) or **overhang**
   <br>(empty cell below); the highlight sees through the model
+- **Smart cut (print in parts)** – cuts storeys at floor plates (floor1 / floor2 / … / roof) and extracts decorations hanging under ceilings (lanterns, chandeliers, garlands …) as separate parts; toggle cuts to merge/split storeys, show/hide single parts, and export a ZIP with per-part STL / 3MF, `manifest.json` (anchors + assembly offsets) and instructions
+- **Auto-rotate** – toolbar button orbits the camera around the target with the same spherical-theta step as a left-drag (the grid turns with the model): 2 RPM clockwise seen from above (~30 s per turn), time-based so frame caps do not slow it
+- **Block more blocks** – one block ID per line in the settings panel (`minecraft:grass_block` or `grass`; legacy `minecraft:grass` maps to the grass block), stored in a cookie for this browser only; blocked blocks are hidden, not exported, do not occlude neighbours and are ignored by the support check; saving reports how many blocks were hidden, warns when nothing matched, and has a one-click clear
+- **Hover block ID** – the top-right of the viewport shows the block ID under the cursor (e.g. `minecraft:oak_leaves`); a "Green outline" checkbox toggles a thin green frame around the hovered block (picks only visible layers when sliced)
 - **Layer slicing** – a vertical dual-handle rail on the right sets a closed Y interval and hides everything outside it
+- **Export range prompt** – when the viewport shows only part of the model, the toolbar Download STL / 3MF buttons ask whether to export everything or just the previewed layers
+- **Hidden-face culling** – faces shared by adjacent full blocks are never emitted; previews, STL and 3MF shrink a lot (garden: 6.23M → 1.07M triangles) while the support check stays untouched
+- **FPS readout and frame cap** – bottom-left of the viewport shows current / target FPS; click it to set the target (default 60; 10–120 in 1 FPS steps, coarser exponential steps above 120, unlimited at the right end)
+- **Support check toggle** – the toolbar button on the main screen is off by default; click to turn floating / overhang highlights on (the panel checkbox stays in sync)
+- **Keyboard-driven sliders** – every slider accepts arrow keys (plus Home / End / PageUp / PageDown); the layer rail remembers the last activated handle and never lets a boundary cross
 - **Layer-range export** – export only the layers inside `[a, b]` (STL / 3MF), seated on the bed by default
 - **Adjustable export scale** – "size per block (mm)" is set in the panel, stored in `config.ini`, applied to
   both STL and 3MF, with the print size shown live (e.g. 690 × 560 × 570 mm)
-- **Render settings panel** – roughness, metalness, exposure, ambient / key / fill / rim light intensity, shadows, grid, ground and wireframe, all live-adjustable
+- **Render settings panel** – opens as an overlay on the right, never squeezing or resizing the canvas; roughness, metalness, exposure, ambient / key / fill / rim light intensity, shadows, grid, ground and wireframe, all live-adjustable
 - **Automatic Minecraft resource detection** – point at a `.minecraft` folder or a client jar and the resource packs and textures are picked up automatically
 - **Colour theming** – dark & light mode for the viewer
 - **Model info** – face count, vertex count, bounding box size, material count
@@ -27,6 +40,7 @@ The project consists of two parts:
 
 - **Backend** (`server.py`) – A Flask server that reads Litematica schematics with `litemapy` and WorldEdit blueprints with `schematic_io.py`, converts recognized blocks into triangular mesh geometry, and outputs a binary STL file.
 - **Frontend** (`static/`) – A Three.js-based 3D viewer that renders the STL in the browser with full lighting, shadow, and orbit controls.
+  Three.js r173 is vendored locally under `static/vendor/three/` (with its MIT `LICENSE`); the page makes no external CDN requests.
 
 ### Supported Blocks
 
@@ -50,6 +64,12 @@ corner combination matches the game exactly.
 About 340 decorative blocks (torches, vines, signs, buttons, pistons, …) are
 skipped – they have no solid collision shape and are not suitable for 3D
 printing.
+
+Exception: `minecraft:bamboo` (the plant) is not built from the four overlapping
+vanilla multipart models; it becomes one **2/16 wide × 1 tall cuboid** using the
+`bamboo_stalk` texture with the single-stalk UVs (a stalk strip plus small end caps).
+The coloured preview / 3MF and the STL export agree on that shape, so it neither
+renders as messy intersecting quads nor loses its print-ready thin stalk.
 
 Geometry data:
 
@@ -115,11 +135,27 @@ doors from such a blueprint all fall back to their default facing (every stair
 faces north, no fence connects). Export `.litematic` straight from Litematica if
 orientation matters.
 
-### Very large blueprints
+### Very large blueprints and hidden-face culling
 
-Mesh size grows linearly with block count: 500k blocks ≈ 6.2M triangles ≈ 600MB
-of vertex data. Such models still load (30 s here, slicing and export work), at
-the cost of two deliberate trade-offs:
+Only visible surfaces are meshed. A face shared by two adjacent full blocks is
+dropped, and the decision is geometric: the quad must lie on the cell boundary
+and the neighbour must truly cover all six faces of a 1×1×1 cube. That is measured
+from the resolved model geometry rather than the `cube` family (which also contains
+pressure plates, candles, anvils and other partial shapes), so visible faces are
+never removed; partial blocks (slabs, stairs, fences ...) still act as occluders
+and have their own boundary faces culled when they meet a full cube.
+
+- **Support analysis is unaffected** – occupancy still records every non-empty block,
+  so floating / overhang results are identical to before; the overlay is built from
+  that block list, not from the mesh
+- **Layer-range exports keep their cut faces** – only blocks inside the requested Y
+  interval count as occluders, so the top and bottom of a slice stay closed
+- **Measured** – 497k-block garden: 6.23M → 1.07M triangles, build 30 s → ~7 s;
+  19547: 366k → 188k; tea house: 128k → 93k (many stairs/slabs, smaller gain).
+  STL and 3MF exports shrink by the same factor. Each distinct block state is
+  resolved once.
+
+Two further trade-offs for big models:
 
 - triangles are accumulated in `array('f')` and written out as raw bytes, which
   drops peak build memory for 500k blocks from ~5 GB to under 700 MB (a Python
@@ -215,6 +251,59 @@ needs support), floating blocks draw the whole cube. Detection runs in the same
 server-side pass as the mesh (`support_check.py`) and travels in a binary tail
 appended to `mesh.bin`.
 
+### Smart Cut (storey floors + ceiling-hung decorations)
+
+Minecraft buildings are mostly hollow shells, so printing one piece needs
+supports everywhere and often exceeds the build volume. The **Smart cut**
+toolbar button opens a side panel (`cut_service.py`) that plans, previews and
+exports printable parts:
+
+- **Floor cuts (floor1 / floor2 / … / roof)** – per layer the planner measures the
+  largest connected exposed top / underside plate and the vertical neck width,
+  then scores every horizontal plane (complete underside of the slab above plus
+  the slab top below, adjusted by the neck width). Cuts scoring ≥ 0.5, at least
+  3 layers apart and leaving enough cells on both sides are kept. Cuts sit right
+  *below* a floor slab, so each upper part starts with a solid flat base. If the
+  top band is ≥ 18% stairs / slabs / trapdoors / carpets it is labelled `roof`
+  (roof / top storey), otherwise `floor_N`. The panel lists every candidate cut:
+  unchecking one merges the two bands, checking it again splits them, and the
+  preview is rebuilt each time.
+- **Ceiling-hung decoration extraction** – a flood fill from the base layer that
+  may only step laterally or *up* marks every block reachable from below/side as
+  structure. Whatever is left can only be attached from above; 6-neighbour
+  clusters with a contact block above become separate `decor_N` parts,
+  annotated with the ceiling `anchor` cell, the host floor part (`attachTo`) and
+  a glue offset (`glueOffsetMm`). Leftover clusters with no contact at all are
+  fully floating and only produce a warning. Overhangs, balconies and eaves stay
+  connected downward to the base, and wall-mounted lanterns connect laterally,
+  so neither is extracted. The *Extract as separate parts* toggle disables it.
+- **Part rebuild** – every part is meshed again from its own cell subset with
+  in-part face culling (cells outside the part count as air). Cut faces appear
+  automatically and each part is a closed union of block solids – no boolean or
+  mesh repair is needed. Parts are pairwise disjoint and their union is the whole
+  model (the `blocked` list applies here too). STL uses the simplified box
+  writer, 3MF the coloured pipeline.
+- **Preview** – `/api/cut/preview` returns a compact binary (`L2SC` magic + plan
+  JSON + positions-only float32). The viewer builds one mesh per part, colours
+  floor parts from a palette and decorations pink, and toggles visibility per
+  part. While cutting, the main mesh and slice rail are hidden; closing the
+  panel (or Esc) restores them, and hover picking is paused.
+- **Export ZIP** – downloads `{stem}_parts.zip` with `{id}_{label}.stl` and/or
+  `.3mf` per part (`format=stl|3mf|both`, 3MF carries per-face colour
+  materials), `manifest.json` (bbox, mm sizes, block and triangle counts, cut
+  scores, decoration anchors, `assembledOffsetMm`, `glueOffsetMm`) and a
+  bilingual `README.txt` with assembly steps. Every part is seated onto Y = 0
+  on its own (`seat=0` disables it).
+- **Assembly** – stack floor parts bottom-up, matching each cut face to the top
+  of the part below (see `assembledOffsetMm`); glue decorations under their host
+  ceiling using `glueOffsetMm`, measured from the printed bounding-box minimum
+  corner of both parts. Tree supports are recommended for thin hanging pieces.
+- **Limits** – resolution is one block and cuts lie on block boundaries (no
+  oblique planes or booleans); fully floating blocks are only warned about;
+  floor detection is heuristic and adjustable through the cut checkboxes;
+  multi-deck non-building models (e.g. a yacht) may produce many cuts and the
+  panel warns about that.
+
 ### Layer Slicing and Layer-Range Export
 
 Once a model is loaded a vertical rail appears along the right of the viewport
@@ -224,6 +313,9 @@ Once a model is loaded a vertical rail appears along the right of the viewport
 - Drag a handle to move that bound, drag the coloured band to shift the whole
   window, click the bare track to jump the nearest bound, double-click the track
   (or press ⟳) to show everything again
+- Once the rail has focus, arrow keys nudge the boundary that was activated last:
+  the rail remembers whether the low or high handle was touched, and a boundary
+  can never cross the other one or leave the model's layer range
 - Layers outside the interval are not drawn; the grid/ground follows the cut
   plane so the slice sits on the platform instead of hovering in mid-air
 
@@ -244,25 +336,145 @@ A middle layer range would otherwise keep its schematic height, and slicers
 report the plate as empty (`no object fully inside plate`). Uncheck it to keep the
 original coordinates.
 
+### Export range prompt for a partial slice
+
+When the viewport shows only part of the model (the layer rail is not on the full
+range), the toolbar **Download STL** and **Download 3MF** buttons first ask:
+
+- **Export all** – ignore the slice and export the whole model (no filename suffix)
+- **Preview only** – export only the visible layer interval, with a `_y{low}-{high}` suffix
+- **Cancel** – downloads nothing; `Esc` or clicking the backdrop also cancels
+
+The panel's *Export range STL / 3MF* buttons already target an explicit range, so
+they never ask. When the slice covers the whole model the toolbar buttons
+download directly without a prompt.
+
+### Block more blocks
+
+Type one block ID per line in **Block more blocks** in the settings panel:
+
+- Both `minecraft:oak_leaves` and `oak_leaves` work (the `minecraft:` namespace
+  is added automatically); entries are lower-cased, de-duplicated, and blank
+  lines or `#` comments are ignored; `grass` / `minecraft:grass` are accepted as
+  the legacy id for `minecraft:grass_block`
+- The list is stored in the cookie `l2s_blocked_blocks` (one year, this browser
+  only), so it survives reloads and is reused on the next visit
+- Blocked blocks are not drawn, no longer occlude neighbours' hidden-face
+  culling, are skipped by the support check, and are absent from STL / 3MF
+  exports; saving or **Clear all** rebuilds the loaded model immediately
+- After saving, the status reads `Saved and applied · N blocks hidden`; if no
+  block in the current model matched, a yellow warning asks you to check the ID.
+  Use the hover block ID at the top-right to discover the exact ID
+- The blocks the project already skips (torches, signs, plants, ...) are
+  unaffected and need not be listed again
+
+The backend endpoints (`/api/mesh`, `/api/export/3mf`, `/convert`) accept the
+same list in the multipart field `blocked`, one ID per line or comma-separated.
+
+### Hover block ID and green outline
+
+A small overlay at the top-right of the viewport reads `Hovered block <id>  ☑ Green outline`:
+
+- Moving over the model shows the ID of the block whose face is under the cursor
+  (e.g. `minecraft:oak_leaves`); leaving the canvas or hovering the background
+  shows `—`
+- **Green outline** is on by default and draws a thin green wire box around the
+  hovered block cell (scaled/sliced with the model); turning it off keeps the ID
+- With a partial slice only visible layers are picked; changing the slice or
+  orbiting clears/refreshes the highlight
+- Locally opened `.stl` files and the fallback STL have no block table and show `—`
+- Implementation: `/api/mesh` ships a per-triangle → block-record → cell +
+  palette-ID table; the client performs GPU picking with a 1×1 off-screen render
+  (only the cursor pixel), avoiding CPU raycasts over millions of triangles
+
+### Auto-rotate
+
+The **Auto-rotate** toolbar button orbits the camera around `controls.target`
+with the same spherical-theta step as a left-drag (`theta -= angle`):
+
+- **2 RPM**, **clockwise seen from above** (~30 s per turn) — the low setting of
+  common motorised jewellery turntables
+- Because the camera moves, the **grid and ground turn with the model** exactly
+  like a left-drag; holding a drag pauses auto-rotate and releasing resumes it
+- Angle accumulates from real time, independent of any target frame-rate cap;
+  clicking the button again stops immediately
+
+### FPS readout and target frame rate
+
+A small badge in the bottom-left corner of the viewport shows
+`current FPS · target N`. Click it to open a target frame-rate slider:
+
+- Default 60; the slider is not linear in FPS but follows an **exponential value
+  table** (`FPS_VALUES`):
+  - **10–120**: one value per FPS, for precise adjustment (each arrow key press is exactly ±1)
+  - **above 120**: progressively coarser steps (125, 130, 140 ... 1000, 1200 ... 10000)
+  - **far right**: `∞` unlimited (render on every `requestAnimationFrame`)
+- The display refresh rate is no longer probed; the cap is whatever you choose.
+  Below the display rate whole display frames are skipped to hold the target; above
+  it the renderer simply runs at the display rate
+- Current FPS counts frames actually rendered, updated every 0.5 s; unlimited shows
+  as `target ∞`
+- Keyboard: arrows move one table entry, Home jumps to 10, End jumps to unlimited
+
+### Keyboard sliders
+
+Every `input[type=range]` slider in the panel (including the target FPS slider) supports:
+
+- `←` / `↓` decrease and `→` / `↑` increase by one step, clamped to min / max
+- `PageUp` / `PageDown` move ten steps, `Home` / `End` jump to min / max
+- When focus is on the page background (for example right after clicking the
+  canvas), arrow keys still drive the slider that was touched last
+- For the FPS slider a step is one entry of the exponential table above
+
 ### API Endpoints
 
 **POST** `/convert` – Upload a schematic (`.litematic` / `.schematic` / `.schem`) and receive a binary `.stl` response.
 
 - Request: `multipart/form-data` with field name `file`
-- Optional: `layer_min` / `layer_max` (closed layer interval), `seat=0` to keep the schematic height (seating is on by default)
+- Optional: `layer_min` / `layer_max` (closed layer interval), `seat=0` to keep the schematic height (seating is on by default), `blocked` (newline/comma-separated extra block IDs to skip)
 - Response: `application/octet-stream` (binary STL, millimetres)
 
 **POST** `/api/mesh` – Upload a schematic and receive a zipped textured mesh.
 
-- Request: `multipart/form-data` with field name `file`
+- Request: `multipart/form-data` with field name `file`; optional `blocked` field (same list format)
 - Response: `application/zip` containing `mesh.bin` (positions / normals / UVs / face indices) and `atlas.png`
-- The JSON header carries `layers: [[y, triangles], ...]` (ascending) and `layerRange: [lowest, highest]`
+- The JSON header carries `layers: [[y, triangles], ...]` (ascending),
+  `layerRange: [lowest, highest]`, `blockPalette` (block IDs) and
+  `blockedCount` (extra blocked blocks skipped this time)
+- Optional tail after the support issues: `uint32 recordCount`,
+  `int32 cells[recordCount*3]`, `uint16 paletteIdx[recordCount]`,
+  `uint32 triCount`, `uint32 blockRecord[triCount]` (hover-pick table)
 
 **POST** `/api/export/3mf` – Upload a schematic and receive a coloured `.3mf`.
 
 - Request: `multipart/form-data` with field name `file`
-- Optional: `layer_min` / `layer_max` / `seat=0`, as above
+- Optional: `layer_min` / `layer_max` / `seat=0` / `blocked`, as above
 - Response: `application/octet-stream` (3MF, millimetres, per-face colour materials)
+
+**POST** `/api/cut/plan` – smart-cut plan as JSON.
+
+- Request: `multipart/form-data` with `file`; optional `blocked`, `cuts` (JSON array or
+  comma-separated cut layers; absent = auto-detect, `[]` = no cuts, one whole part),
+  `decor=0` to disable decoration extraction
+- Response: `application/json` with `model` (blocks / bbox / layer range / mm size),
+  `cuts` (selected cuts with scores), `candidates` (all auto-detected cuts), `parts`
+  (floor / roof / decoration entries: layers, cell count, bbox, sizes, support stats,
+  `anchor` / `attachTo` / `glueOffsetMm` for decorations) and `warnings`
+
+**POST** `/api/cut/preview` – per-part preview binary (same fields as `/api/cut/plan`).
+
+- Response: `application/octet-stream`: `L2SC` magic + uint32 header length + UTF-8 plan
+  JSON (each part extended with `triangleStart` / `triangleCount`) + float32 vertex
+  positions (9 floats per triangle, block units; JSON padded to a 4-byte boundary)
+- Requires the Minecraft resource resolver; `503 minecraft_not_configured` otherwise
+
+**POST** `/api/cut/export` – per-part ZIP.
+
+- Request: `multipart/form-data` with `file`; optional `blocked`, `cuts`, `decor`,
+  `format=stl|3mf|both` (default `stl`), `seat=0`
+- Response: `application/zip`, download name `{stem}_parts.zip`, containing
+  `{id}_{label}.stl` / `.3mf` per part, `manifest.json` and `README.txt`; formats with
+  3MF need the Minecraft resource resolver (503 otherwise)
 
 **GET** `/api/config` – Read the current configuration (`config.ini`).
 
@@ -279,7 +491,9 @@ original coordinates.
 
 ```
 litematic2stl/
-├── server.py              # Flask backend – routes and STL conversion
+├── server.py              # Flask backend – routes, STL conversion and smart-cut API
+├── cut_service.py         # smart cut: cell grid, floor detection, decoration extraction, piece meshing + zip
+├── test_smart_cut.py      # smart-cut unit tests (no Minecraft client needed)
 ├── config_store.py        # config.ini reader/writer
 ├── render_service.py      # texture atlas, textured mesh builder, 3MF export
 ├── mc_textures.py         # Minecraft model/texture resolver (jar + resource packs)
@@ -294,6 +508,7 @@ litematic2stl/
 ├── static/
 │   ├── index.html         # 3D viewer UI
 │   ├── css/style.css
+│   ├── vendor/three/      # vendored Three.js r173 (MIT, LICENSE included)
 │   └── js/
 │       ├── app.js         # Three.js viewer application
 │       └── i18n.js        # Chinese / English strings
@@ -307,6 +522,13 @@ litematic2stl/
 - [x] Coloured rendering and coloured export (MC texture / block colour / solid modes, coloured 3MF export)
 - [x] Support check (floating / overhang highlight, see-through)
 - [x] Export scale (mm per block) configurable in the UI and persisted
+- [x] Hidden-face culling (shared faces between full blocks skipped; support check and slice boundaries unaffected)
+- [x] Local Three.js, FPS / target frame-rate readout and cap (exponential slider), keyboard slider controls
+- [x] Settings panel as an overlay, toolbar support-check button (off by default), simplified slender bamboo cuboid
+- [x] Export range prompt for partial slices, cookie-backed extra blocked blocks, auto-rotate (2 RPM clockwise)
+- [x] Auto-rotate as a camera orbit (same spherical-theta logic as left-drag; grid turns too), hover block ID + green outline, blocked-count / no-match feedback
+- [x] Smart cut: storey floors (floor1…roof), ceiling-hung decoration extraction, per-part preview / visibility, parts ZIP (STL/3MF + manifest + README)
+- [ ] Oblique cut planes / boolean connectors (mortise-tenon, pins with clearance); automatic build-volume sub-splitting
 - [ ] Embed the textures in the exported file (3MF supports it; currently colour-only materials)
 - [ ] Draw translucent blocks (glass, leaves) in a separate pass
 
@@ -335,6 +557,8 @@ into the web service. Not worth it today.
 - **[Three.js](https://threejs.org/)** by [mrdoob](https://github.com/mrdoob) and contributors  
   Licensed under the MIT License.  
   Copyright © 2010-2026 three.js authors.
+  r173 files (`three.module.js`, `three.core.js`, `OrbitControls`, `STLLoader`) are
+  vendored under `static/vendor/three/` with the original MIT license in `LICENSE`.
 
 - **[litemapy](https://github.com/SmylerMC/litemapy)** by [SmylerMC](https://github.com/SmylerMC) and contributors  
   Licensed under the GPL-3.0 License.  

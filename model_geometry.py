@@ -135,8 +135,51 @@ class ModelGeometry:
         self.entries = entries
 
 
+BAMBOO_TEXTURE = 'minecraft:block/bamboo_stalk'
+
+# Bamboo is rendered as one plain, slender 2/16 x 1 x 2/16 cuboid carrying the
+# stalk texture.  The vanilla blockstate stacks four overlapping multipart
+# models (bamboo1..4 plus leaf overlays), which turned each plant into a pile
+# of intersecting quads and looked wrong in the atlas.  The UVs below are the
+# official single-stalk model's (bamboo1_age0): a 2x16 strip for the four
+# sides and the small end caps at (13,0)-(15,2) / (13,4)-(15,6).
+_BAMBOO_GEO = None
+
+
+def _bamboo_geometry():
+    global _BAMBOO_GEO
+    if _BAMBOO_GEO is not None:
+        return ModelGeometry(_BAMBOO_GEO)
+    x0 = 7.0 / 16.0
+    x1 = 9.0 / 16.0
+    z0 = 7.0 / 16.0
+    z1 = 9.0 / 16.0
+    corners = [
+        (x0, 0.0, z0), (x1, 0.0, z0), (x1, 1.0, z0), (x0, 1.0, z0),
+        (x0, 0.0, z1), (x1, 0.0, z1), (x1, 1.0, z1), (x0, 1.0, z1),
+    ]
+    face_uvs = (
+        ('north', [0, 0, 2, 16]),
+        ('south', [0, 0, 2, 16]),
+        ('east', [0, 0, 2, 16]),
+        ('west', [0, 0, 2, 16]),
+        ('up', [13, 0, 15, 2]),
+        ('down', [13, 4, 15, 6]),
+    )
+    entries = []
+    for face_name, uv in face_uvs:
+        normal, _, _ = FACE_INFO[face_name]
+        quad = _face_corners(corners, face_name, normal)
+        uv_quad = _uv_quad(uv, face_name)
+        entries.append((quad, face_name, normal, uv_quad, BAMBOO_TEXTURE))
+    _BAMBOO_GEO = entries
+    return ModelGeometry(entries)
+
+
 def build_model_geometry(resolver, block_id, state):
     """Build the exact per-face geometry for a block in a given state."""
+    if block_id == 'minecraft:bamboo':
+        return _bamboo_geometry()
     bs = resolver._blockstate(block_id)
     if not bs:
         return ModelGeometry([])

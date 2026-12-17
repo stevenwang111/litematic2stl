@@ -32,6 +32,18 @@ const sliceCapHigh = document.getElementById('sliceCapHigh')
 const sliceCapLow = document.getElementById('sliceCapLow')
 const btnSliceReset = document.getElementById('btnSliceReset')
 
+// FPS HUD（渲染区左下角）
+const fpsHud = document.getElementById('fpsHud')
+const fpsBadge = document.getElementById('fpsBadge')
+const fpsText = document.getElementById('fpsText')
+const fpsPopover = document.getElementById('fpsPopover')
+const targetFpsInput = document.getElementById('setTargetFps')
+const valTargetFps = document.getElementById('valTargetFps')
+const fpsRangeHint = document.getElementById('fpsRangeHint')
+const btnAutoRotate = document.getElementById('btnAutoRotate')
+const hoverBlockId = document.getElementById('hoverBlockId')
+const hoverHighlightToggle = document.getElementById('hoverHighlightToggle')
+
 initI18n()
 
 // ---------- Three.js 场景 ----------
@@ -136,7 +148,7 @@ const DEFAULT_SETTINGS = {
   grid: true,
   ground: true,
   wireframe: false,
-  support: true,
+  support: false,
   bgColor: '#111827',
 }
 
@@ -154,6 +166,29 @@ let currentBlockColors = {}    // texture name -> {r,g,b}
 let currentFile = null         // the File object of the loaded litematic
 let modelBlockSize = null      // model size in blocks, for the mm readout
 let unitMm = 10                // export scale: millimetres per block
+let currentBlockedMatched = null  // extra blocked blocks actually skipped
+// Auto-rotate mimics a jewellery display turntable: the common 2 RPM slow
+// setting (30 s per turn), clockwise as seen from above.  It orbits the camera
+// with OrbitControls' own rotate-left path, so the grid and ground turn with
+// the model exactly like a left-drag.
+const AUTO_ROTATE_RPM = 2
+const AUTO_ROTATE_RAD_PER_SEC = AUTO_ROTATE_RPM * Math.PI * 2 / 60
+let autoRotate = false
+let autoRotateLastAt = null
+// Hover block readout + green cell outline (GPU id pick, see hover section).
+let hoverHighlightEnabled = true
+let hoverCell = null           // { x, y, z, id } of the block under the cursor
+let pickScene = null
+let pickMesh = null
+let pickMaterial = null
+let pickTarget = null
+let pickCamera = null
+let hoverInside = false
+let hoverDragging = false
+let lastHoverClient = null
+let hoverLastPickAt = 0
+let hoverPickTimer = 0
+const HOVER_PICK_MS = 90
 // Layer slicing.  The backend emits the triangles one Y layer at a time, so a
 // contiguous run of triangles is a contiguous run of layers and the whole
 // slice feature is just a moving geometry draw range.
@@ -161,8 +196,10 @@ let sliceLayers = null         // [[y, triangleStart, triangleCount], ...] asc
 let sliceRange = null          // [minY, maxY] of the whole schematic
 let sliceLow = null            // currently visible layers (inclusive)
 let sliceHigh = null
+let activeBoundary = 'low'     // which rail handle the keyboard edits ('low' | 'high')
 
 function clearModel() {
+  if (cutOpen) closeCutPanel()
   if (currentMesh) {
     scene.remove(currentMesh)
     currentMesh.traverse(o => {
@@ -185,7 +222,14 @@ function clearModel() {
   currentBlockColors = {}
   currentStlData = null
   currentStlName = 'model.stl'
+  autoRotateLastAt = null
+  currentBlockedMatched = null
   modelBlockSize = null
+  if (pickScene && pickMesh) {
+    pickScene.remove(pickMesh)
+    pickMesh = null
+  }
+  clearHoverVisual(true)
   sliceLayers = null
   sliceRange = null
   sliceLow = null
@@ -363,9 +407,37 @@ function loadMesh(zipBuffer, name) {
     currentMesh.userData.atlasRects = rects || {}
     // block-space origin and scale, so the slice can position the grid at the
     // cut plane
-    currentMesh.userData.sliceFrame = { minY: bb0.min.y, scale: placed.scale }
+    const frameCx = (bb0.min.x + bb0.max.x) / 2
+    const frameCz = (bb0.min.z + bb0.max.z) / 2
+    const frameMinY = bb0.min.y
+    currentMesh.userData.sliceFrame = { minY: frameMinY, scale: placed.scale }
+    currentMesh.userData.blockFrame = {
+      cx: frameCx, cz: frameCz, minY: frameMinY, scale: placed.scale,
+    }
+    currentMesh.userData.blockPalette = header.blockPalette || []
+    currentMesh.userData.blockCells = mesh.blockCells || null
+    currentMesh.userData.blockPaletteIdx = mesh.blockPaletteIdx || null
+    currentBlockedMatched = typeof header.blockedCount === 'number' ? header.blockedCount : null
     scene.add(currentMesh)
     currentMaterial = material
+
+    // hover block pick attribute: one block record per triangle's 3 vertices
+    if (Array.isArray(header.blockPalette) && header.blockPalette.length &&
+        mesh.blockIndices && mesh.blockIndices.length === header.triangleCount &&
+        mesh.blockCells && mesh.blockPaletteIdx) {
+      const triCount = header.triangleCount
+      const recordPerVertex = new Float32Array(triCount * 3)
+      for (let t = 0; t < triCount; t++) {
+        const rec = mesh.blockIndices[t]
+        recordPerVertex[t * 3] = rec
+        recordPerVertex[t * 3 + 1] = rec
+        recordPerVertex[t * 3 + 2] = rec
+      }
+      geometry.setAttribute('blockRecord', new THREE.BufferAttribute(recordPerVertex, 1))
+      attachBlockPicker(meshObj)
+      currentMesh.userData.hoverOutline = buildHoverOutline(placed.scale)
+      currentMesh.add(currentMesh.userData.hoverOutline)
+    }
 
     // highlights for blocks with nothing underneath
     currentSupport = buildSupportOverlay(issues, bb0, placed.scale)
@@ -413,6 +485,252 @@ function loadMesh(zipBuffer, name) {
     refreshWireframeVisibility()
     buildColorMap()
     setupSlice(header)
+  })
+}
+
+// ---------- 鼠标指向方块：GPU id 拾取 + 绿色框线 ----------
+const _pickSize = new THREE.Vector2()
+const _pickColor = new THREE.Color()
+
+function buildHoverOutline(scale) {
+  const box = new THREE.BoxGeometry(1, 1, 1)
+  const edges = new THREE.EdgesGeometry(box)
+  box.dispose()
+  const outline = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({
+    color: 0x2bff7a,
+    transparent: true,
+    opacity: 0.95,
+    depthTest: false,
+    depthWrite: false,
+  }))
+  outline.name = 'hoverOutline'
+  outline.visible = false
+  outline.renderOrder = 30
+  outline.frustumCulled = false
+  outline.userData.baseScale = scale
+  return outline
+}
+
+function initHoverPicker() {
+  if (pickScene) return
+  pickScene = new THREE.Scene()
+  pickMaterial = new THREE.ShaderMaterial({
+    vertexShader: `
+      attribute float blockRecord;
+      varying float vBlockRecord;
+      void main() {
+        vBlockRecord = blockRecord;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying float vBlockRecord;
+      void main() {
+        // record index + 1, packed into RGBA bytes; 0 = background miss
+        float v = floor(vBlockRecord + 0.5) + 1.0;
+        float b0 = mod(v, 256.0); v = floor(v / 256.0);
+        float b1 = mod(v, 256.0); v = floor(v / 256.0);
+        float b2 = mod(v, 256.0); v = floor(v / 256.0);
+        float b3 = mod(v, 256.0);
+        gl_FragColor = vec4(b0, b1, b2, b3) / 255.0;
+      }
+    `,
+    side: THREE.DoubleSide,
+    depthTest: true,
+    depthWrite: true,
+  })
+  pickMaterial.toneMapped = false
+  pickTarget = new THREE.WebGLRenderTarget(1, 1, {
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    depthBuffer: true,
+    stencilBuffer: false,
+    type: THREE.UnsignedByteType,
+    format: THREE.RGBAFormat,
+  })
+  pickTarget.texture.colorSpace = THREE.NoColorSpace
+  pickTarget.texture.generateMipmaps = false
+  pickCamera = new THREE.PerspectiveCamera()
+
+  if (hoverHighlightToggle) {
+    hoverHighlightEnabled = !!hoverHighlightToggle.checked
+    hoverHighlightToggle.addEventListener('change', () => {
+      hoverHighlightEnabled = !!hoverHighlightToggle.checked
+      updateHoverOutline()
+    })
+  }
+
+  const canvas = renderer.domElement
+  canvas.addEventListener('pointermove', (ev) => {
+    hoverInside = true
+    lastHoverClient = { x: ev.clientX, y: ev.clientY }
+    if (ev.buttons) { clearHoverVisual(); return }
+    scheduleHoverPick(ev.clientX, ev.clientY)
+  })
+  canvas.addEventListener('pointerleave', () => {
+    hoverInside = false
+    lastHoverClient = null
+    clearHoverVisual()
+  })
+  canvas.addEventListener('pointerdown', () => {
+    hoverDragging = true
+    clearHoverVisual()
+  })
+  window.addEventListener('pointerup', (ev) => {
+    if (!hoverDragging) return
+    hoverDragging = false
+    const rect = canvas.getBoundingClientRect()
+    if (ev.clientX >= rect.left && ev.clientX < rect.right &&
+        ev.clientY >= rect.top && ev.clientY < rect.bottom) {
+      hoverInside = true
+      lastHoverClient = { x: ev.clientX, y: ev.clientY }
+      scheduleHoverPick(ev.clientX, ev.clientY)
+    }
+  })
+  // Camera moves (wheel zoom, auto-rotate) change the block under a stationary
+  // cursor; refresh the pick, throttled inside scheduleHoverPick.
+  controls.addEventListener('change', () => {
+    if (!hoverInside || hoverDragging || !lastHoverClient) return
+    scheduleHoverPick(lastHoverClient.x, lastHoverClient.y)
+  })
+}
+
+function attachBlockPicker(meshObj) {
+  if (!pickScene) initHoverPicker()
+  if (!pickScene || !meshObj) return
+  if (pickMesh) pickScene.remove(pickMesh)
+  pickMesh = new THREE.Mesh(meshObj.geometry, pickMaterial)
+  pickMesh.frustumCulled = false
+  pickScene.add(pickMesh)
+  clearHoverVisual()
+}
+
+function clearHoverVisual() {
+  hoverCell = null
+  if (hoverPickTimer) {
+    clearTimeout(hoverPickTimer)
+    hoverPickTimer = 0
+  }
+  if (hoverBlockId) hoverBlockId.textContent = '—'
+  const outline = currentMesh && currentMesh.userData.hoverOutline
+  if (outline) outline.visible = false
+}
+
+function updateHoverOutline() {
+  const outline = currentMesh && currentMesh.userData.hoverOutline
+  const frame = currentMesh && currentMesh.userData.blockFrame
+  if (!outline) return
+  const show = !!(hoverHighlightEnabled && hoverCell && frame)
+  outline.visible = show
+  if (!show) return
+  outline.position.set(
+    (hoverCell.x + 0.5 - frame.cx) * frame.scale,
+    (hoverCell.y + 0.5 - frame.minY) * frame.scale,
+    (hoverCell.z + 0.5 - frame.cz) * frame.scale,
+  )
+  outline.scale.setScalar(frame.scale * 1.004)
+  outline.updateMatrix()
+}
+
+function setHoverCell(cell) {
+  if (!cell) {
+    clearHoverVisual()
+    return
+  }
+  hoverCell = cell
+  if (hoverBlockId) hoverBlockId.textContent = cell.id
+  updateHoverOutline()
+}
+
+function scheduleHoverPick(clientX, clientY) {
+  lastHoverClient = { x: clientX, y: clientY }
+  if (!pickMesh || !pickTarget) return
+  const now = performance.now()
+  const wait = HOVER_PICK_MS - (now - hoverLastPickAt)
+  if (wait <= 0) {
+    if (hoverPickTimer) { clearTimeout(hoverPickTimer); hoverPickTimer = 0 }
+    hoverLastPickAt = now
+    pickHoverAt(clientX, clientY)
+  } else if (!hoverPickTimer) {
+    hoverPickTimer = setTimeout(() => {
+      hoverPickTimer = 0
+      if (!hoverInside || !lastHoverClient || hoverDragging) return
+      hoverLastPickAt = performance.now()
+      pickHoverAt(lastHoverClient.x, lastHoverClient.y)
+    }, wait)
+  }
+}
+
+function pickHoverAt(clientX, clientY) {
+  if (cutOpen) { clearHoverVisual(); return }
+  if (!currentMesh || !pickMesh || !pickTarget || !pickScene || !pickCamera) {
+    clearHoverVisual()
+    return
+  }
+  const canvas = renderer.domElement
+  const rect = canvas.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  if (clientX < rect.left || clientX >= rect.right ||
+      clientY < rect.top || clientY >= rect.bottom) {
+    clearHoverVisual()
+    return
+  }
+  renderer.getDrawingBufferSize(_pickSize)
+  const dw = Math.max(1, Math.floor(_pickSize.x))
+  const dh = Math.max(1, Math.floor(_pickSize.y))
+  const px = Math.min(dw - 1, Math.max(0, Math.floor((clientX - rect.left) / rect.width * dw)))
+  const pyTop = Math.min(dh - 1, Math.max(0, Math.floor((clientY - rect.top) / rect.height * dh)))
+
+  // Same camera, but only the single pixel under the cursor is rendered.
+  pickCamera.fov = camera.fov
+  pickCamera.aspect = camera.aspect
+  pickCamera.near = camera.near
+  pickCamera.far = camera.far
+  pickCamera.zoom = camera.zoom
+  pickCamera.filmOffset = camera.filmOffset
+  pickCamera.position.copy(camera.position)
+  pickCamera.quaternion.copy(camera.quaternion)
+  pickCamera.updateMatrixWorld()
+  pickCamera.setViewOffset(dw, dh, px, pyTop, 1, 1)
+
+  currentMesh.updateMatrixWorld()
+  currentMesh.matrixWorld.decompose(pickMesh.position, pickMesh.quaternion, pickMesh.scale)
+  pickMesh.updateMatrixWorld(true)
+
+  const prevTarget = renderer.getRenderTarget()
+  const prevColor = renderer.getClearColor(_pickColor)
+  const prevAlpha = renderer.getClearAlpha()
+  const buf = new Uint8Array(4)
+  try {
+    renderer.setRenderTarget(pickTarget)
+    renderer.setClearColor(0x000000, 0)
+    renderer.render(pickScene, pickCamera)
+    renderer.readRenderTargetPixels(pickTarget, 0, 0, 1, 1, buf)
+  } finally {
+    renderer.setRenderTarget(prevTarget)
+    renderer.setClearColor(prevColor, prevAlpha)
+  }
+
+  const val = buf[0] + buf[1] * 256 + buf[2] * 65536 + buf[3] * 16777216
+  if (!val) {
+    clearHoverVisual()
+    return
+  }
+  const rec = val - 1
+  const cells = currentMesh.userData.blockCells
+  const palIdx = currentMesh.userData.blockPaletteIdx
+  const palette = currentMesh.userData.blockPalette || []
+  if (!cells || !palIdx || rec < 0 || rec >= palIdx.length || rec * 3 + 2 >= cells.length) {
+    clearHoverVisual()
+    return
+  }
+  const id = palette[palIdx[rec]]
+  if (!id) {
+    clearHoverVisual()
+    return
+  }
+  setHoverCell({
+    x: cells[rec * 3], y: cells[rec * 3 + 1], z: cells[rec * 3 + 2], id,
   })
 }
 
@@ -530,7 +848,41 @@ function parseMesh(bytes) {
       }
     }
   }
-  return { header, positions, normals, uvs, faces, issues }
+
+  // Optional hover-pick table (servers with block labels):
+  //   uint32 recordCount, int32 cells[recordCount*3], uint16 paletteIdx[recordCount],
+  //   uint32 triangleBlockCount, uint32 blockRecord[triangleBlockCount]
+  let blockIndices = null
+  let blockCells = null
+  let blockPaletteIdx = null
+  if (Array.isArray(header.blockPalette) && header.blockPalette.length && off + 4 <= bytes.byteLength) {
+    const recordCount = view.getUint32(off, true)
+    off += 4
+    if (off + recordCount * 14 + 4 <= bytes.byteLength) {
+      blockCells = new Int32Array(recordCount * 3)
+      for (let i = 0; i < recordCount * 3; i++) {
+        blockCells[i] = view.getInt32(off + i * 4, true)
+      }
+      off += recordCount * 12
+      blockPaletteIdx = new Uint16Array(recordCount)
+      for (let i = 0; i < recordCount; i++) {
+        blockPaletteIdx[i] = view.getUint16(off + i * 2, true)
+      }
+      off += recordCount * 2
+      const triCount = view.getUint32(off, true)
+      off += 4
+      if (triCount === header.triangleCount && off + triCount * 4 <= bytes.byteLength) {
+        blockIndices = new Uint32Array(triCount)
+        for (let i = 0; i < triCount; i++) {
+          blockIndices[i] = view.getUint32(off + i * 4, true)
+        }
+      }
+    }
+  }
+  return {
+    header, positions, normals, uvs, faces, issues,
+    blockIndices, blockCells, blockPaletteIdx,
+  }
 }
 
 // ---------- 支撑检查高亮 ----------
@@ -762,6 +1114,7 @@ function applySlice(low, high) {
   high = Math.min(hi, Math.max(low, high))
   sliceLow = low
   sliceHigh = high
+  clearHoverVisual()
 
   const mesh = currentMesh && currentMesh.userData.mesh
   if (mesh && sliceLayers && sliceLayers.length) {
@@ -823,9 +1176,31 @@ function resetSlice() {
   applySlice(sliceRange[0], sliceRange[1])
 }
 
+// The rail remembers which handle was activated last; keyboard arrows move
+// that boundary by one layer and never let it cross the other boundary or the
+// model's layer range.
+function setActiveBoundary(which) {
+  if (which !== 'low' && which !== 'high') return
+  activeBoundary = which
+  if (sliceHandleLow) sliceHandleLow.classList.toggle('active', which === 'low')
+  if (sliceHandleHigh) sliceHandleHigh.classList.toggle('active', which === 'high')
+}
+
+function nudgeSlice(delta) {
+  if (!sliceRange) return
+  if (activeBoundary === 'low') {
+    const next = Math.min(sliceHigh, Math.max(sliceRange[0], sliceLow + delta))
+    applySlice(next, sliceHigh)
+  } else {
+    const next = Math.max(sliceLow, Math.min(sliceRange[1], sliceHigh + delta))
+    applySlice(sliceLow, next)
+  }
+}
+
 function initSliceRail() {
   if (!sliceTrack || !sliceRail) return
   let drag = null
+  setActiveBoundary(activeBoundary)
 
   const boundaryAt = (ev) => {
     const rect = sliceTrack.getBoundingClientRect()
@@ -838,9 +1213,24 @@ function initSliceRail() {
     if (!sliceRange) return
     ev.preventDefault()
     ev.stopPropagation()
+    if (mode === 'low' || mode === 'high') setActiveBoundary(mode)
     drag = { mode, from: boundaryAt(ev), low: sliceLow, high: sliceHigh }
+    if (sliceTrack.focus) {
+      try { sliceTrack.focus({ preventScroll: true }) } catch (err) { sliceTrack.focus() }
+    }
     if (ev.currentTarget.setPointerCapture) ev.currentTarget.setPointerCapture(ev.pointerId)
   }
+
+  // Keyboard: arrows move the last activated boundary (clamped in nudgeSlice).
+  registerKeyboardSlider(sliceTrack, nudgeSlice)
+  sliceTrack.addEventListener('keydown', (ev) => {
+    if (!sliceRange || ev.altKey || ev.ctrlKey || ev.metaKey) return
+    const dir = (ev.key === 'ArrowUp' || ev.key === 'ArrowRight') ? 1
+      : (ev.key === 'ArrowDown' || ev.key === 'ArrowLeft') ? -1 : 0
+    if (!dir) return
+    ev.preventDefault()
+    nudgeSlice(dir)
+  })
 
   if (sliceHandleLow) sliceHandleLow.addEventListener('pointerdown', (ev) => begin('low', ev))
   if (sliceHandleHigh) sliceHandleHigh.addEventListener('pointerdown', (ev) => begin('high', ev))
@@ -883,6 +1273,179 @@ function initSliceRail() {
 
   sliceTrack.addEventListener('dblclick', resetSlice)
   if (btnSliceReset) btnSliceReset.addEventListener('click', resetSlice)
+}
+
+// ---------- 屏蔽更多方块（浏览器 Cookie 持久化）----------
+const BLOCKED_COOKIE = 'l2s_blocked_blocks'
+
+function normalizeBlockId(raw) {
+  const text = String(raw || '').trim().toLowerCase()
+  if (!text || text.startsWith('#')) return ''
+  const id = text.includes(':') ? text : 'minecraft:' + text
+  // Pre-1.13 name for the grass block; the hint documents `grass`.
+  return id === 'minecraft:grass' ? 'minecraft:grass_block' : id
+}
+
+function parseBlockedText(text) {
+  const seen = new Set()
+  const list = []
+  for (const part of String(text || '').split(/[\n,;]+/)) {
+    const id = normalizeBlockId(part)
+    if (id && !seen.has(id)) {
+      seen.add(id)
+      list.push(id)
+    }
+  }
+  return list
+}
+
+function readBlockedCookie() {
+  try {
+    for (const part of (document.cookie || '').split(';')) {
+      const item = part.trim()
+      const eq = item.indexOf('=')
+      if (eq < 0) continue
+      if (item.slice(0, eq) === BLOCKED_COOKIE) {
+        return parseBlockedText(decodeURIComponent(item.slice(eq + 1)))
+      }
+    }
+  } catch (err) { /* malformed cookie: ignore */ }
+  return []
+}
+
+function writeBlockedCookie(list) {
+  if (list && list.length) {
+    const value = encodeURIComponent(list.join('\n'))
+    document.cookie = `${BLOCKED_COOKIE}=${value}; max-age=31536000; path=/; SameSite=Lax`
+  } else {
+    document.cookie = `${BLOCKED_COOKIE}=; max-age=0; path=/; SameSite=Lax`
+  }
+}
+
+let blockedBlocks = readBlockedCookie()
+let blockedBusy = false
+
+function blockedField(form) {
+  if (blockedBlocks.length) form.append('blocked', blockedBlocks.join('\n'))
+}
+
+function initBlockedPanel() {
+  const input = document.getElementById('blockedListInput')
+  const btnSave = document.getElementById('btnSaveBlocked')
+  const btnClear = document.getElementById('btnClearBlocked')
+  const status = document.getElementById('blockedStatus')
+  if (input) input.value = blockedBlocks.join('\n')
+  const setStatus = (text, kind) => {
+    if (!status) return
+    status.textContent = text
+    status.className = 'status' + (kind ? ' ' + kind : '')
+  }
+  const apply = async (list, okText) => {
+    if (blockedBusy) return
+    blockedBusy = true
+    blockedBlocks = list
+    writeBlockedCookie(list)
+    if (input) input.value = list.join('\n')
+    try {
+      if (currentFile) {
+        setStatus(t('applyingBlocks'), '')
+        currentStlData = null
+        await uploadLitematic(currentFile)
+      }
+      if (list.length && typeof currentBlockedMatched === 'number') {
+        if (currentBlockedMatched > 0) {
+          setStatus(t('blockedSavedCount').replace('{n}', String(currentBlockedMatched)), 'ok')
+        } else {
+          setStatus(t('blockedNoMatch'), 'warn')
+        }
+      } else {
+        setStatus(okText, 'ok')
+      }
+    } finally {
+      blockedBusy = false
+    }
+  }
+  if (btnSave) btnSave.addEventListener('click', () => {
+    apply(parseBlockedText(input ? input.value : ''), t('blockedSaved'))
+  })
+  if (btnClear) btnClear.addEventListener('click', () => {
+    apply([], t('blockedCleared'))
+  })
+}
+
+// ---------- 导出范围询问（局部切片时）----------
+let exportChoiceResolve = null
+
+function exportErrorMessage(code) {
+  if (code === 'empty_layer_range' || code === 'empty_model') return t('errEmptyModel')
+  if (code === 'schematic_too_large') return t('errTooLarge')
+  if (code === 'minecraft_not_configured') return t('errMcNotConfigured')
+  return code
+}
+
+function askExportScope(kind) {
+  const r = currentRange()
+  if (!r || r.full) return Promise.resolve('all')
+  const modal = document.getElementById('exportModal')
+  const msg = document.getElementById('exportModalMsg')
+  if (!modal) return Promise.resolve('preview')
+  if (msg) {
+    msg.textContent = t('exportChoiceMsg')
+      .replace('{low}', String(r.low))
+      .replace('{high}', String(r.high))
+      .replace('{n}', String(r.layers))
+      .replace('{kind}', kind === '3mf' ? '3MF' : 'STL')
+  }
+  modal.hidden = false
+  const defaultBtn = document.getElementById('btnExportAll')
+  if (defaultBtn) {
+    try { defaultBtn.focus({ preventScroll: true }) } catch (err) { defaultBtn.focus() }
+  }
+  return new Promise(resolve => { exportChoiceResolve = resolve })
+}
+
+function closeExportModal(choice) {
+  const modal = document.getElementById('exportModal')
+  if (modal) modal.hidden = true
+  const resolve = exportChoiceResolve
+  exportChoiceResolve = null
+  if (resolve) resolve(choice)
+}
+
+function initExportModal() {
+  const modal = document.getElementById('exportModal')
+  if (!modal) return
+  const on = (id, choice) => {
+    const el = document.getElementById(id)
+    if (el) el.addEventListener('click', () => closeExportModal(choice))
+  }
+  on('btnExportAll', 'all')
+  on('btnExportPreview', 'preview')
+  on('btnExportCancel', null)
+  modal.addEventListener('pointerdown', (ev) => {
+    if (ev.target === modal) closeExportModal(null)
+  })
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !modal.hidden) {
+      ev.preventDefault()
+      closeExportModal(null)
+    }
+  })
+}
+
+function triggerDownload(blob, name) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = name
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+}
+
+function rangeSuffix(r) {
+  return `_y${r.low}-${r.high}`
 }
 
 // ---------- 高级导出（按层范围）----------
@@ -959,6 +1522,7 @@ async function exportLayerRange(kind) {
   const r = currentRange()
   const form = new FormData()
   form.append('file', currentFile)
+  blockedField(form)
   if (r && !r.full) {
     form.append('layer_min', String(r.low))
     form.append('layer_max', String(r.high))
@@ -1192,6 +1756,89 @@ function bindToggle(id, key, onChange) {
   })
 }
 
+// ---------- 滑杆键盘操作 ----------
+// Every range slider supports arrow keys (plus PageUp/PageDown/Home/End) and
+// clamps to its own min/max.  The last slider the user touched stays reachable
+// from the keyboard even after clicking the empty canvas (focus falls to body).
+const sliderKeyHandlers = new Map()
+let lastActiveSlider = null
+
+function registerKeyboardSlider(el, handler) {
+  if (!el) return
+  sliderKeyHandlers.set(el, handler)
+  const activate = () => { lastActiveSlider = el }
+  el.addEventListener('focus', activate)
+  el.addEventListener('pointerdown', activate)
+}
+
+function rangeStepInfo(el) {
+  const min = parseFloat(el.min)
+  const max = parseFloat(el.max)
+  const step = parseFloat(el.step)
+  return {
+    min: Number.isFinite(min) ? min : 0,
+    max: Number.isFinite(max) ? max : 100,
+    step: Number.isFinite(step) && step > 0 ? step : 1,
+    decimals: (String(el.step).split('.')[1] || '').length,
+  }
+}
+
+function setRangeValue(el, value) {
+  const info = rangeStepInfo(el)
+  const clamped = Math.min(info.max, Math.max(info.min, value))
+  const next = parseFloat(clamped.toFixed(info.decimals))
+  if (parseFloat(el.value) === next) return
+  el.value = String(next)
+  el.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+function bindRangeKeyboard(el) {
+  registerKeyboardSlider(el, (dir) => {
+    const info = rangeStepInfo(el)
+    setRangeValue(el, parseFloat(el.value) + dir * info.step)
+  })
+  el.addEventListener('keydown', (e) => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return
+    const info = rangeStepInfo(el)
+    const cur = parseFloat(el.value)
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault(); setRangeValue(el, cur + info.step)
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault(); setRangeValue(el, cur - info.step)
+    } else if (e.key === 'PageUp') {
+      e.preventDefault(); setRangeValue(el, cur + info.step * 10)
+    } else if (e.key === 'PageDown') {
+      e.preventDefault(); setRangeValue(el, cur - info.step * 10)
+    } else if (e.key === 'Home') {
+      e.preventDefault(); setRangeValue(el, info.min)
+    } else if (e.key === 'End') {
+      e.preventDefault(); setRangeValue(el, info.max)
+    }
+  })
+  // let the custom keyboard handler drive the value instead of the native
+  // range default, so clamping and the input event are identical everywhere
+  el.addEventListener('keydown', (e) => {
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(e.key)) {
+      e.stopPropagation()
+    }
+  })
+}
+
+function initKeyboardSliders() {
+  document.querySelectorAll('input[type="range"]').forEach(bindRangeKeyboard)
+  document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return
+    if (e.target !== document.body) return   // focused controls handle their own keys
+    const dir = (e.key === 'ArrowRight' || e.key === 'ArrowUp') ? 1
+      : (e.key === 'ArrowLeft' || e.key === 'ArrowDown') ? -1 : 0
+    if (!dir || !lastActiveSlider) return
+    const handler = sliderKeyHandlers.get(lastActiveSlider)
+    if (!handler) return
+    e.preventDefault()
+    handler(dir)
+  })
+}
+
 function initSettingsPanel() {
   bindSlider('setRoughness', 'valRoughness', 'roughness')
   bindSlider('setMetalness', 'valMetalness', 'metalness')
@@ -1209,9 +1856,22 @@ function initSettingsPanel() {
   bindToggle('setGrid', 'grid', v => { gridHelper.visible = v })
   bindToggle('setGround', 'ground', v => { ground.visible = v })
   bindToggle('setWireframe', 'wireframe', () => refreshWireframeVisibility())
-  bindToggle('setSupport', 'support', v => {
-    if (currentSupport) currentSupport.visible = v
-  })
+
+  // Support check: the main toolbar button is the primary toggle; the panel
+  // checkbox mirrors it.  Off by default.
+  const supportCheckbox = document.getElementById('setSupport')
+  if (supportCheckbox) {
+    supportCheckbox.checked = settings.support
+    supportCheckbox.addEventListener('change', () => applySupportVisibility(supportCheckbox.checked))
+  }
+  const btnSupportToggle = document.getElementById('btnSupportToggle')
+  if (btnSupportToggle) {
+    btnSupportToggle.addEventListener('click', () => applySupportVisibility(!settings.support))
+  }
+  applySupportVisibility(settings.support)
+  if (btnAutoRotate) {
+    btnAutoRotate.addEventListener('click', () => setAutoRotate(!autoRotate))
+  }
 
   const bg = document.getElementById('setBgColor')
   if (bg) {
@@ -1234,18 +1894,16 @@ function initSettingsPanel() {
   const panel = document.getElementById('settingsPanel')
   const btnOpen = document.getElementById('btnSettings')
   const btnClose = document.getElementById('btnCloseSettings')
-  // the panel takes width away from the canvas, so the renderer has to be told
-  const reflow = () => {
-    resize()
-    setTimeout(resize, 280)   // after the width transition
-  }
+  // The panel is an overlay above the canvas now, so opening or closing it
+  // never changes the canvas size and needs no resize.
   if (btnOpen) btnOpen.addEventListener('click', () => {
-    panel.classList.toggle('open')
-    reflow()
+    const open = panel.classList.toggle('open')
+    btnOpen.setAttribute('aria-expanded', String(open))
+    if (open && cutOpen) closeCutPanel()
   })
   if (btnClose) btnClose.addEventListener('click', () => {
     panel.classList.remove('open')
-    reflow()
+    if (btnOpen) btnOpen.setAttribute('aria-expanded', 'false')
   })
 
   const reset = document.getElementById('btnResetSettings')
@@ -1262,6 +1920,7 @@ function initSettingsPanel() {
       renderer.setClearColor(settings.bgColor)
       refreshWireframeVisibility()
       setMode(settings.mode)
+      applySupportVisibility(settings.support)
     })
   }
 }
@@ -1271,7 +1930,7 @@ function applyAllSettingsToUI() {
     setRoughness: 'roughness', setMetalness: 'metalness', setExposure: 'exposure',
     setAmbient: 'ambient', setKeyLight: 'keyLight', setFillLight: 'fill',
     setRimLight: 'rim', setShadows: 'shadows', setGrid: 'grid',
-    setGround: 'ground', setWireframe: 'wireframe',
+    setGround: 'ground', setWireframe: 'wireframe', setSupport: 'support',
   }
   for (const [id, key] of Object.entries(map)) {
     const el = document.getElementById(id)
@@ -1294,6 +1953,43 @@ function applyAllSettingsToUI() {
 function refreshWireframeVisibility() {
   if (!currentWireframe) return
   currentWireframe.visible = settings.wireframe
+}
+
+function setAutoRotate(on) {
+  autoRotate = !!on
+  autoRotateLastAt = null
+  if (btnAutoRotate) {
+    btnAutoRotate.classList.toggle('active', autoRotate)
+    btnAutoRotate.setAttribute('aria-pressed', String(autoRotate))
+  }
+}
+
+// Orbit the camera around controls.target by `angle` radians using the same
+// spherical-theta step as OrbitControls' own rotate-left (left mouse drag).
+// The grid and ground turn with the model because the camera moves, and the
+// angle is applied once per rendered frame from real elapsed time.
+const _orbitOffset = new THREE.Vector3()
+const _orbitSpherical = new THREE.Spherical()
+function orbitCameraLeft(angle) {
+  if (!Number.isFinite(angle) || angle === 0) return
+  _orbitOffset.copy(camera.position).sub(controls.target)
+  _orbitSpherical.setFromVector3(_orbitOffset)
+  _orbitSpherical.theta -= angle
+  _orbitOffset.setFromSpherical(_orbitSpherical)
+  camera.position.copy(controls.target).add(_orbitOffset)
+  camera.lookAt(controls.target)
+}
+
+function applySupportVisibility(on) {
+  settings.support = !!on
+  if (currentSupport) currentSupport.visible = settings.support
+  const btn = document.getElementById('btnSupportToggle')
+  if (btn) {
+    btn.classList.toggle('active', settings.support)
+    btn.setAttribute('aria-pressed', String(settings.support))
+  }
+  const cb = document.getElementById('setSupport')
+  if (cb) cb.checked = settings.support
 }
 
 function setModelColor(color) {
@@ -1401,6 +2097,7 @@ async function uploadLitematic(file) {
   try {
     const formData = new FormData()
     formData.append('file', file)
+    blockedField(formData)
 
     // Prefer the textured mesh when a Minecraft path is configured; fall
     // back to the plain STL otherwise.
@@ -1417,7 +2114,7 @@ async function uploadLitematic(file) {
 
     if (meshResp && !meshResp.ok) {
       const code = await errorCode(meshResp)
-      if (code === 'schematic_too_large') throw new Error(code)
+      if (code === 'schematic_too_large' || code === 'empty_model') throw new Error(code)
       meshResp = null        // any other failure: fall back to the plain STL
     }
 
@@ -1444,7 +2141,7 @@ async function uploadLitematic(file) {
     currentStlName = modelStem(file.name) + '.stl'
     loadSTL(await blob.arrayBuffer(), currentStlName)
   } catch (err) {
-    const message = err.message === 'schematic_too_large' ? t('errTooLarge') : err.message
+    const message = exportErrorMessage(err.message)
     alert(t('errLitematic') + message)
   } finally {
     setLoading(false)
@@ -1461,20 +2158,47 @@ litematicInput.addEventListener('change', async e => {
 
 // ---------- 下载 STL ----------
 btnDownload.addEventListener('click', async () => {
+  if (!currentFile) {
+    // A locally opened STL has no schematic behind it, so it is its own full model.
+    if (!currentStlData) {
+      alert(t('errNoModel'))
+      return
+    }
+    triggerDownload(currentStlData, currentStlName)
+    return
+  }
+
+  const scope = await askExportScope('stl')
+  if (!scope) return
+  const r = currentRange()
+  if (scope === 'preview' && r && !r.full) {
+    setLoading(true)
+    try {
+      const form = new FormData()
+      form.append('file', currentFile)
+      form.append('layer_min', String(r.low))
+      form.append('layer_max', String(r.high))
+      seatField(form)
+      blockedField(form)
+      const resp = await fetch('/convert', { method: 'POST', body: form })
+      if (!resp.ok) throw new Error(exportErrorMessage(await errorCode(resp)))
+      const blob = await resp.blob()
+      triggerDownload(blob, modelStem(currentFile.name) + rangeSuffix(r) + '.stl')
+    } catch (err) {
+      alert(t('errLitematic') + err.message)
+    } finally {
+      setLoading(false)
+    }
+    return
+  }
+
   // A large blueprint defers the plain STL until now, so build it on demand.
-  if (!currentStlData && currentFile) await refreshStl()
+  if (!currentStlData) await refreshStl()
   if (!currentStlData) {
     alert(t('errNoModel'))
     return
   }
-  const url = URL.createObjectURL(currentStlData)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = currentStlName
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  triggerDownload(currentStlData, currentStlName)
 })
 
 btnDownload3mf.addEventListener('click', async () => {
@@ -1482,27 +2206,29 @@ btnDownload3mf.addEventListener('click', async () => {
     alert(t('errNoModel'))
     return
   }
+  const scope = await askExportScope('3mf')
+  if (!scope) return
+  const r = currentRange()
+  const partial = scope === 'preview' && r && !r.full
   setLoading(true)
   try {
     const formData = new FormData()
     formData.append('file', currentFile)
+    if (partial) {
+      formData.append('layer_min', String(r.low))
+      formData.append('layer_max', String(r.high))
+    }
     seatField(formData)
+    blockedField(formData)
     const resp = await fetch('/api/export/3mf', { method: 'POST', body: formData })
     if (!resp.ok) {
-      throw new Error(await errorCode(resp))
+      throw new Error(exportErrorMessage(await errorCode(resp)))
     }
     const blob = await resp.blob()
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = modelStem(currentFile.name) + '.3mf'
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
+    triggerDownload(blob, modelStem(currentFile.name)
+      + (partial ? rangeSuffix(r) : '') + '.3mf')
   } catch (err) {
-    const message = err.message === 'schematic_too_large' ? t('errTooLarge') : err.message
-    alert(t('errLitematic') + message)
+    alert(t('errLitematic') + err.message)
   } finally {
     setLoading(false)
   }
@@ -1601,6 +2327,8 @@ btnLang.addEventListener('click', () => {
   setMode(currentMode)
   updateSliceUI()
   updateAdvInfo()
+  updateFpsHud()
+  if (cutOpen) renderCutPanel()
 })
 
 // ---------- Minecraft 配置 ----------
@@ -1711,6 +2439,7 @@ async function refreshStl(file) {
     const form = new FormData()
     form.append('file', source)
     seatField(form)
+    blockedField(form)
     const resp = await fetch('/convert', { method: 'POST', body: form })
     if (resp.ok) {
       currentStlData = await resp.blob()
@@ -1800,21 +2529,668 @@ window.addEventListener('resize', resize)
 // 初始时适应
 setTimeout(resize, 50)
 
+// ---------- 帧率显示与限帧 ----------
+const FPS_MIN = 10
+const FPS_FINE_MAX = 120
+const FPS_DEFAULT = 60
+// 10–120 every 1 FPS (precise), then coarse exponential steps, then unlimited.
+const FPS_COARSE = [
+  125, 130, 140, 150, 160, 170, 180, 190, 200, 215, 230, 250, 270, 290, 320,
+  350, 380, 420, 460, 500, 550, 600, 700, 800, 900, 1000, 1200, 1400, 1600,
+  1800, 2000, 2400, 2800, 3200, 3600, 4000, 5000, 6000, 7000, 8000, 9000, 10000,
+]
+const FPS_VALUES = (() => {
+  const values = []
+  for (let v = FPS_MIN; v <= FPS_FINE_MAX; v++) values.push(v)
+  for (const v of FPS_COARSE) values.push(v)
+  values.push(Infinity)        // unlimited: render on every animation frame
+  return values
+})()
+let targetFps = FPS_DEFAULT
+let measuredFps = 0
+let nextRenderAt = 0
+let fpsWindowStart = 0
+let fpsWindowFrames = 0
+
+function fpsLabel(value) {
+  return Number.isFinite(value) ? String(value) : '∞'
+}
+
+// The slider's raw value is an index into FPS_VALUES: 111 fine steps cover
+// 10–120, the list then thins out exponentially up to 10000, ending at ∞.
+function fpsIndexFor(value) {
+  const num = Number.isFinite(value) ? value : Infinity
+  if (!Number.isFinite(num)) return FPS_VALUES.length - 1
+  let best = 0
+  let bestDiff = Infinity
+  for (let i = 0; i < FPS_VALUES.length; i++) {
+    const v = FPS_VALUES[i]
+    if (!Number.isFinite(v)) break
+    const diff = Math.abs(v - num)
+    if (diff < bestDiff) { best = i; bestDiff = diff }
+  }
+  return best
+}
+
+function updateFpsHud() {
+  const label = fpsLabel(targetFps)
+  const cur = measuredFps > 0 ? String(Math.round(measuredFps)) : '--'
+  if (fpsText) fpsText.textContent = t('fpsHud').replace('{cur}', cur).replace('{target}', label)
+  if (valTargetFps) valTargetFps.textContent = label
+  if (fpsRangeHint) fpsRangeHint.textContent = t('fpsRange')
+  if (targetFpsInput) {
+    targetFpsInput.min = '0'
+    targetFpsInput.max = String(FPS_VALUES.length - 1)
+    targetFpsInput.step = '1'
+    targetFpsInput.value = String(fpsIndexFor(targetFps))
+    targetFpsInput.setAttribute('aria-valuetext', label)
+  }
+}
+
+function setTargetFps(value) {
+  if (value === Infinity || value === 'unlimited' || value === null) {
+    targetFps = Infinity
+  } else {
+    const num = Number(value)
+    if (!Number.isFinite(num)) return
+    targetFps = FPS_VALUES[fpsIndexFor(Math.max(FPS_MIN, num))]
+  }
+  nextRenderAt = 0
+  updateFpsHud()
+}
+
+function initFpsHud() {
+  updateFpsHud()
+  if (targetFpsInput) {
+    targetFpsInput.addEventListener('input', () => {
+      const idx = Math.max(0, Math.min(FPS_VALUES.length - 1,
+        parseInt(targetFpsInput.value, 10) || 0))
+      targetFps = FPS_VALUES[idx]
+      nextRenderAt = 0
+      updateFpsHud()
+    })
+  }
+  if (fpsBadge) {
+    fpsBadge.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      const open = fpsPopover.hidden
+      fpsPopover.hidden = !open
+      fpsBadge.setAttribute('aria-expanded', String(open))
+    })
+  }
+  document.addEventListener('pointerdown', (ev) => {
+    if (!fpsHud || !fpsPopover || fpsPopover.hidden) return
+    if (!fpsHud.contains(ev.target)) {
+      fpsPopover.hidden = true
+      fpsBadge.setAttribute('aria-expanded', 'false')
+    }
+  })
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && fpsPopover && !fpsPopover.hidden) {
+      fpsPopover.hidden = true
+      fpsBadge.setAttribute('aria-expanded', 'false')
+    }
+  })
+}
+
 // ---------- 渲染循环 ----------
-function animate() {
+function animate(now) {
   requestAnimationFrame(animate)
+  if (typeof now !== 'number') now = performance.now()
+  // Unlimited (∞) renders on every animation frame; a finite target skips
+  // display frames so the rendered rate settles on the requested value.
+  if (Number.isFinite(targetFps)) {
+    const interval = 1000 / targetFps
+    if (now < nextRenderAt - 0.5) return
+    nextRenderAt += interval
+    if (nextRenderAt < now - interval) nextRenderAt = now + interval
+  } else {
+    nextRenderAt = now
+  }
+  if (!fpsWindowStart) fpsWindowStart = now
+  fpsWindowFrames++
+  // Auto-rotate orbits the camera like a left-drag.  Real elapsed time drives
+  // the angle so a capped frame rate does not slow the orbit down; the 0.5 s
+  // cap avoids a jump after a backgrounded tab resumes.  While the user is
+  // dragging (OrbitControls state not NONE) the automatic orbit pauses.
+  if (autoRotate) {
+    let orbitDt = 0
+    if (autoRotateLastAt !== null) {
+      orbitDt = Math.min(0.5, Math.max(0, (now - autoRotateLastAt) / 1000))
+    }
+    autoRotateLastAt = now
+    if (orbitDt > 0 && controls.state === -1) {
+      orbitCameraLeft(AUTO_ROTATE_RAD_PER_SEC * orbitDt)
+    }
+  } else {
+    autoRotateLastAt = null
+  }
   controls.update()
   renderer.render(scene, camera)
+  const elapsed = now - fpsWindowStart
+  if (elapsed >= 500) {
+    measuredFps = fpsWindowFrames * 1000 / elapsed
+    fpsWindowFrames = 0
+    fpsWindowStart = now
+    updateFpsHud()
+  }
 }
-animate()
+
+// ---------- 智能切割：楼层分件 + 天花悬垂装饰 ----------
+// The server returns a compact binary (magic L2SC + JSON plan + float32
+// positions in block units).  Parts are rendered as separate meshes with
+// their own colour so each one can be shown / hidden, and exported as a zip
+// of per-part STL / 3MF files plus manifest.json and README.txt.
+const CUT_PALETTE = ['#5aa9e6', '#7ed957', '#ffb74d', '#ce93d8', '#ef5350',
+  '#4db6ac', '#ffd54f', '#9575cd', '#f06292', '#aed581']
+const CUT_DECOR_COLOR = '#ff7ab6'
+const cutPanelEl = document.getElementById('cutPanel')
+const btnCut = document.getElementById('btnCut')
+const btnCloseCut = document.getElementById('btnCloseCut')
+const cutSummaryEl = document.getElementById('cutSummary')
+const cutWarningsEl = document.getElementById('cutWarnings')
+const cutCutListEl = document.getElementById('cutCutList')
+const cutPartsListEl = document.getElementById('cutPartsList')
+const cutDecorCountEl = document.getElementById('cutDecorCount')
+const cutDecorListEl = document.getElementById('cutDecorList')
+const cutDecorEnableEl = document.getElementById('cutDecorEnable')
+const cutFormatEl = document.getElementById('cutFormat')
+const cutSeatBedEl = document.getElementById('cutSeatBed')
+const btnCutExport = document.getElementById('btnCutExport')
+const cutStatusEl = document.getElementById('cutStatus')
+
+let cutOpen = false
+let cutPlan = null
+let cutPreviewGroup = null
+let cutPartMeshes = new Map()   // part id -> THREE.Mesh
+let cutVisibility = new Map()   // part id -> bool
+let cutColorById = new Map()    // part id -> css colour
+let cutSelectedCuts = null      // Set<number> or null for auto
+let cutDecorEnabled = true
+let cutBusy = false
+let cutReqToken = 0
+let cutPreviewTimer = 0
+
+function setCutStatus(text, cls = '') {
+  if (!cutStatusEl) return
+  cutStatusEl.textContent = text || ''
+  cutStatusEl.className = 'status' + (cls ? ' ' + cls : '')
+}
+
+function cutForm() {
+  const form = new FormData()
+  form.append('file', currentFile)
+  blockedField(form)
+  if (cutSelectedCuts !== null) {
+    const list = Array.from(cutSelectedCuts).sort((a, b) => a - b)
+    form.append('cuts', JSON.stringify(list))
+  }
+  form.append('decor', cutDecorEnabled ? '1' : '0')
+  return form
+}
+
+function cutPartName(plan, part) {
+  if (!part) return '-'
+  if (part.kind === 'roof') return t('cutKindRoof')
+  const num = String(part.label || '').split('_').pop()
+  if (part.kind === 'decor') return t('cutKindDecor').replace('{n}', num)
+  if (plan && plan.cuts && plan.cuts.length === 0 && plan.floorCount <= 1) return t('cutKindWhole')
+  return t('cutKindFloor').replace('{n}', num)
+}
+
+function cutPartRef(plan, id) {
+  const p = plan && plan.parts ? plan.parts.find(x => x.id === id) : null
+  return p ? cutPartName(plan, p) : (id || '-')
+}
+
+function formatCutWarning(w, plan) {
+  if (!w) return null
+  switch (w.code) {
+    case 'no_floor_cut':
+      return { cls: 'cut-note', text: t('cutWarnNoFloor') }
+    case 'many_cuts':
+      return { cls: 'cut-warn', text: t('cutWarnManyCuts').replace('{n}', String(w.count)) }
+    case 'decor_large':
+      return { cls: 'cut-warn', text: t('cutWarnDecorLarge').replace('{n}', String(w.count)).replace('{max}', String(w.maxCells)) }
+    case 'many_decor':
+      return { cls: 'cut-warn', text: t('cutWarnManyDecor').replace('{n}', String(w.count)) }
+    case 'floating_blocks':
+      return { cls: 'cut-warn', text: t('cutWarnFloating').replace('{cells}', String(w.cells)).replace('{clusters}', String(w.clusters)) }
+    case 'thin_part':
+      return { cls: 'cut-warn', text: t('cutWarnThinPart').replace('{part}', cutPartRef(plan, w.part)).replace('{low}', String(w.layers[0])).replace('{high}', String(w.layers[1])) }
+    case 'part_floating':
+      return { cls: 'cut-warn', text: t('cutWarnPartFloating').replace('{part}', cutPartRef(plan, w.part)).replace('{count}', String(w.count)) }
+    case 'empty_part':
+      return { cls: 'cut-warn', text: t('cutWarnEmptyPart').replace('{layers}', (w.layers || []).join('–')) }
+    default:
+      return null
+  }
+}
+
+function makeCutRow({ checked, color, title, sub, meta, onToggle, partId, cutY }) {
+  const row = document.createElement('label')
+  row.className = 'cut-row'
+  if (partId) row.dataset.partId = partId
+  if (cutY !== undefined) row.dataset.cutY = String(cutY)
+  const cb = document.createElement('input')
+  cb.type = 'checkbox'
+  cb.checked = !!checked
+  cb.addEventListener('change', () => onToggle(cb.checked))
+  row.appendChild(cb)
+  if (color) {
+    const dot = document.createElement('span')
+    dot.className = 'cut-dot'
+    dot.style.background = color
+    row.appendChild(dot)
+  }
+  const main = document.createElement('div')
+  main.className = 'cut-row-main'
+  const trow = document.createElement('div')
+  trow.className = 'cut-row-title'
+  const name = document.createElement('span')
+  name.textContent = title
+  trow.appendChild(name)
+  if (meta) {
+    const tag = document.createElement('span')
+    tag.className = 'cut-row-tag'
+    tag.textContent = meta
+    trow.appendChild(tag)
+  }
+  const subEl = document.createElement('div')
+  subEl.className = 'cut-row-sub'
+  subEl.textContent = sub
+  main.appendChild(trow)
+  main.appendChild(subEl)
+  row.appendChild(main)
+  return row
+}
+
+function renderCutPanel() {
+  if (!cutPanelEl) return
+  const plan = cutPlan
+  if (!plan) {
+    cutSummaryEl.textContent = '-'
+    cutWarningsEl.innerHTML = ''
+    cutCutListEl.innerHTML = ''
+    cutPartsListEl.innerHTML = ''
+    cutDecorListEl.innerHTML = ''
+    cutDecorCountEl.textContent = ''
+    return
+  }
+  const floorParts = plan.parts.filter(p => p.kind !== 'decor')
+  const decorParts = plan.parts.filter(p => p.kind === 'decor')
+
+  cutSummaryEl.textContent = t('cutSummary')
+    .replace('{blocks}', String(plan.model.blocks))
+    .replace('{floors}', String(floorParts.length))
+    .replace('{cuts}', String(plan.cuts.length))
+    .replace('{decor}', String(decorParts.length))
+
+  cutWarningsEl.innerHTML = ''
+  for (const w of (plan.warnings || [])) {
+    const info = formatCutWarning(w, plan)
+    if (!info) continue
+    const el = document.createElement('div')
+    el.className = info.cls
+    el.textContent = info.text
+    cutWarningsEl.appendChild(el)
+  }
+
+  // Candidate cut planes (auto-detected) with checkboxes.  Unchecking merges
+  // the two bands; the server re-plans with exactly the selected cut list.
+  cutCutListEl.innerHTML = ''
+  const candidates = Array.isArray(plan.candidates) ? plan.candidates : []
+  const rows = candidates.slice()
+  if (plan.cuts && plan.cuts.length) {
+    for (const c of plan.cuts) {
+      if (!rows.some(r => r.y === c.y)) rows.push(c)
+    }
+  }
+  rows.sort((a, b) => a.y - b.y)
+  if (!rows.length) {
+    const empty = document.createElement('div')
+    empty.className = 'cut-empty'
+    empty.textContent = t('cutWarnNoFloor')
+    cutCutListEl.appendChild(empty)
+  } else {
+    for (const c of rows) {
+      const checked = cutSelectedCuts ? cutSelectedCuts.has(c.y) : true
+      cutCutListEl.appendChild(makeCutRow({
+        checked,
+        title: t('cutCutAt').replace('{y}', String(c.y)).replace('{ny}', String(c.y + 1)),
+        sub: t('cutCutMeta')
+          .replace('{above}', String(c.plateAbove))
+          .replace('{below}', String(c.plateBelow))
+          .replace('{score}', Number(c.score || 0).toFixed(2)),
+        cutY: c.y,
+        onToggle: (on) => {
+          if (cutSelectedCuts === null) cutSelectedCuts = new Set(plan.cuts.map(x => x.y))
+          if (on) cutSelectedCuts.add(c.y)
+          else cutSelectedCuts.delete(c.y)
+          scheduleCutPreview(120)
+        },
+      }))
+    }
+  }
+
+  // Floor parts with visibility toggles.
+  cutPartsListEl.innerHTML = ''
+  for (const p of floorParts) {
+    cutPartsListEl.appendChild(makeCutRow({
+      checked: cutVisibility.get(p.id) !== false,
+      color: cutColorById.get(p.id) || '#8a94a6',
+      title: cutPartName(plan, p),
+      sub: t('cutPartMeta')
+        .replace('{low}', String(p.layers[0]))
+        .replace('{high}', String(p.layers[1]))
+        .replace('{cells}', String(p.cellCount))
+        .replace('{size}', `${p.sizeMm[0]}×${p.sizeMm[1]}×${p.sizeMm[2]}`),
+      partId: p.id,
+      onToggle: (on) => {
+        cutVisibility.set(p.id, on)
+        applyCutVisibility()
+      },
+    }))
+  }
+
+  // Ceiling-hung decorations.
+  cutDecorCountEl.textContent = `(${decorParts.length})`
+  if (cutDecorEnableEl) cutDecorEnableEl.checked = cutDecorEnabled
+  cutDecorListEl.innerHTML = ''
+  if (!decorParts.length) {
+    const empty = document.createElement('div')
+    empty.className = 'cut-empty'
+    empty.textContent = t('cutNoDecor')
+    cutDecorListEl.appendChild(empty)
+  } else {
+    for (const p of decorParts) {
+      const a = p.anchor || [0, 0, 0]
+      cutDecorListEl.appendChild(makeCutRow({
+        checked: cutVisibility.get(p.id) !== false,
+        color: CUT_DECOR_COLOR,
+        title: cutPartName(plan, p),
+        sub: t('cutDecorMeta')
+          .replace('{x}', String(a[0]))
+          .replace('{y}', String(a[1]))
+          .replace('{z}', String(a[2]))
+          .replace('{cells}', String(p.cellCount))
+          .replace('{host}', cutPartRef(plan, p.attachTo)),
+        partId: p.id,
+        onToggle: (on) => {
+          cutVisibility.set(p.id, on)
+          applyCutVisibility()
+        },
+      }))
+    }
+  }
+}
+
+function applyCutVisibility() {
+  for (const [id, mesh] of cutPartMeshes) {
+    mesh.visible = cutVisibility.get(id) !== false
+  }
+}
+
+function disposeCutPreview() {
+  if (cutPreviewGroup) {
+    scene.remove(cutPreviewGroup)
+    cutPreviewGroup.traverse(o => {
+      if (o.geometry) o.geometry.dispose()
+      if (o.material) o.material.dispose()
+    })
+    cutPreviewGroup = null
+  }
+  cutPartMeshes = new Map()
+  cutColorById = new Map()
+}
+
+function parseCutPreview(buffer) {
+  const dv = new DataView(buffer)
+  const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3))
+  if (magic !== 'L2SC') throw new Error('bad cut preview')
+  const headerLen = dv.getUint32(4, true)
+  const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 8, headerLen)))
+  const dataOffset = (8 + headerLen + 3) & ~3
+  const positions = new Float32Array(buffer, dataOffset, header.triangleCount * 9)
+  return { header, positions }
+}
+
+function applyCutPreview(buffer) {
+  const { header, positions } = parseCutPreview(buffer)
+  const plan = header.plan
+  cutPlan = plan
+  cutSelectedCuts = new Set(plan.cuts.map(c => c.y))
+  const nextVis = new Map()
+  for (const p of plan.parts) {
+    nextVis.set(p.id, cutVisibility.has(p.id) ? cutVisibility.get(p.id) : true)
+  }
+  cutVisibility = nextVis
+
+  disposeCutPreview()
+  cutColorById = new Map()
+  const group = new THREE.Group()
+  group.name = 'cutPreview'
+  let colorIdx = 0
+  for (const part of plan.parts) {
+    let color
+    if (part.kind === 'decor') {
+      color = CUT_DECOR_COLOR
+    } else {
+      color = CUT_PALETTE[colorIdx % CUT_PALETTE.length]
+      colorIdx++
+    }
+    cutColorById.set(part.id, color)
+    if (!part.triangleCount) continue
+    const start = part.triangleStart * 9
+    const arr = positions.subarray(start, start + part.triangleCount * 9)
+    const geo = new THREE.BufferGeometry()
+    geo.setAttribute('position', new THREE.BufferAttribute(arr, 3))
+    geo.computeVertexNormals()
+    const mat = new THREE.MeshStandardMaterial({
+      color,
+      roughness: 0.72,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+      flatShading: true,
+    })
+    const mesh = new THREE.Mesh(geo, mat)
+    mesh.castShadow = true
+    mesh.receiveShadow = true
+    mesh.userData.partId = part.id
+    mesh.visible = cutVisibility.get(part.id) !== false
+    group.add(mesh)
+    cutPartMeshes.set(part.id, mesh)
+  }
+
+  // Match the placement of the main model so the camera and grid stay valid.
+  const frame = currentMesh && currentMesh.userData.blockFrame
+  if (frame) {
+    group.scale.setScalar(frame.scale)
+    group.position.set(-frame.cx * frame.scale, -frame.minY * frame.scale, -frame.cz * frame.scale)
+  } else {
+    const bb = plan.model.bbox
+    const maxDim = Math.max(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]) || 1
+    const scale = 5 / maxDim
+    group.scale.setScalar(scale)
+    group.position.set(
+      -(bb[0] + bb[3]) / 2 * scale,
+      -bb[1] * scale,
+      -(bb[2] + bb[5]) / 2 * scale,
+    )
+  }
+  scene.add(group)
+  cutPreviewGroup = group
+  renderCutPanel()
+}
+
+async function cutFetchPreview() {
+  if (!cutOpen || !currentFile) return
+  const token = ++cutReqToken
+  const hadPlan = !!cutPlan
+  setCutBusy(true)
+  setCutStatus(t('cutPreviewing'))
+  setLoading(true)
+  try {
+    const form = cutForm()
+    const resp = await fetch('/api/cut/preview', { method: 'POST', body: form })
+    if (!resp.ok) {
+      const code = await errorCode(resp)
+      throw new Error(exportErrorMessage(code))
+    }
+    const buf = await resp.arrayBuffer()
+    if (token !== cutReqToken) return
+    applyCutPreview(buf)
+    setCutStatus('')
+  } catch (err) {
+    if (token !== cutReqToken) return
+    const msg = exportErrorMessage(err.message)
+    setCutStatus(t('cutPreviewFailed') + msg, 'warn')
+    if (!hadPlan) alert(t('cutPreviewFailed') + msg)
+  } finally {
+    if (token === cutReqToken) {
+      setCutBusy(false)
+      setLoading(false)
+    }
+  }
+}
+
+function setCutBusy(on) {
+  cutBusy = !!on
+  if (btnCutExport) btnCutExport.disabled = cutBusy
+}
+
+function scheduleCutPreview(delay = 120) {
+  if (!cutOpen) return
+  if (cutPreviewTimer) {
+    clearTimeout(cutPreviewTimer)
+    cutPreviewTimer = 0
+  }
+  if (delay <= 0) {
+    cutFetchPreview()
+    return
+  }
+  cutPreviewTimer = setTimeout(() => {
+    cutPreviewTimer = 0
+    cutFetchPreview()
+  }, delay)
+}
+
+async function openCutPanel() {
+  if (!currentFile) {
+    alert(t('errNoModel'))
+    return
+  }
+  if (cutOpen) return
+  cutOpen = true
+  if (cutPanelEl) cutPanelEl.classList.add('open')
+  if (btnCut) {
+    btnCut.classList.add('active')
+    btnCut.setAttribute('aria-pressed', 'true')
+  }
+  const settingsPanel = document.getElementById('settingsPanel')
+  const btnSettings = document.getElementById('btnSettings')
+  if (settingsPanel) settingsPanel.classList.remove('open')
+  if (btnSettings) btnSettings.setAttribute('aria-expanded', 'false')
+
+  if (currentMesh) currentMesh.visible = false
+  if (sliceRail) sliceRail.classList.remove('visible')
+
+  cutPlan = null
+  cutSelectedCuts = null
+  cutDecorEnabled = true
+  cutVisibility = new Map()
+  if (cutDecorEnableEl) cutDecorEnableEl.checked = true
+  disposeCutPreview()
+  renderCutPanel()
+  await cutFetchPreview()
+}
+
+function closeCutPanel() {
+  if (!cutOpen) return
+  cutOpen = false
+  cutReqToken++
+  if (cutPreviewTimer) {
+    clearTimeout(cutPreviewTimer)
+    cutPreviewTimer = 0
+  }
+  if (cutPanelEl) cutPanelEl.classList.remove('open')
+  if (btnCut) {
+    btnCut.classList.remove('active')
+    btnCut.setAttribute('aria-pressed', 'false')
+  }
+  disposeCutPreview()
+  if (currentMesh) currentMesh.visible = true
+  if (sliceRail && sliceRange) sliceRail.classList.add('visible')
+  setCutBusy(false)
+  setLoading(false)
+  setCutStatus('')
+}
+
+async function exportCutParts() {
+  if (!currentFile) {
+    alert(t('errNoModel'))
+    return
+  }
+  if (!cutPlan || cutBusy) return
+  setCutBusy(true)
+  setCutStatus(t('cutExporting'))
+  try {
+    const form = cutForm()
+    form.append('format', (cutFormatEl && cutFormatEl.value) || 'stl')
+    if (cutSeatBedEl && !cutSeatBedEl.checked) form.append('seat', '0')
+    const resp = await fetch('/api/cut/export', { method: 'POST', body: form })
+    if (!resp.ok) {
+      const code = await errorCode(resp)
+      throw new Error(exportErrorMessage(code))
+    }
+    const blob = await resp.blob()
+    const name = modelStem(currentFile.name) + '_parts.zip'
+    triggerDownload(blob, name)
+    setCutStatus(`${t('cutExported')} · ${name}`, 'ok')
+  } catch (err) {
+    const msg = exportErrorMessage(err.message)
+    setCutStatus(t('cutExportFailed') + msg, 'warn')
+    alert(t('cutExportFailed') + msg)
+  } finally {
+    setCutBusy(false)
+  }
+}
+
+function initCutPanel() {
+  if (btnCut) {
+    btnCut.addEventListener('click', () => {
+      if (cutOpen) closeCutPanel()
+      else openCutPanel()
+    })
+  }
+  if (btnCloseCut) btnCloseCut.addEventListener('click', () => closeCutPanel())
+  if (cutDecorEnableEl) {
+    cutDecorEnableEl.addEventListener('change', () => {
+      cutDecorEnabled = !!cutDecorEnableEl.checked
+      if (cutOpen) scheduleCutPreview(0)
+    })
+  }
+  if (btnCutExport) btnCutExport.addEventListener('click', () => exportCutParts())
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && cutOpen) closeCutPanel()
+  })
+}
 
 // ---------- 启动 ----------
 initSettingsPanel()
+initCutPanel()
+initBlockedPanel()
+initExportModal()
+initKeyboardSliders()
 initSliceRail()
 initAdvExport()
+initFpsHud()
+initHoverPicker()
+setAutoRotate(false)
 setLightMode(true)
 setMode('plain')
 loadMcConfig()
+requestAnimationFrame(animate)
 
 // 调试句柄：便于自动化测试与问题排查
 window.__l2s = {
@@ -1832,6 +3208,43 @@ window.__l2s = {
   get sliceBounds() { return [sliceLow, sliceHigh] },
   get sliceLayers() { return sliceLayers },
   get support() { return currentSupport },
+  get targetFps() { return targetFps },
+  get measuredFps() { return measuredFps },
+  get fpsValues() { return FPS_VALUES },
+  get activeBoundary() { return activeBoundary },
+  get lastActiveSlider() { return lastActiveSlider },
+  get autoRotate() { return autoRotate },
+  get autoRotateRpm() { return AUTO_ROTATE_RPM },
+  get autoRotateRadPerSec() { return AUTO_ROTATE_RAD_PER_SEC },
+  get cameraAzimuth() { return controls.getAzimuthalAngle() },
+  get meshRotationY() { return currentMesh ? currentMesh.rotation.y : 0 },
+  get orbitMode() { return 'spherical-theta' },
+  get hoverId() { return hoverCell ? hoverCell.id : null },
+  get hoverCell() { return hoverCell ? { ...hoverCell } : null },
+  get hoverHighlight() { return hoverHighlightEnabled },
+  get blockedBlocks() { return blockedBlocks.slice() },
+  get blockedMatched() { return currentBlockedMatched },
+  // smart cut state
+  get cutOpen() { return cutOpen },
+  get cutPlan() { return cutPlan },
+  get cutSelectedCuts() { return cutSelectedCuts ? Array.from(cutSelectedCuts).sort((a, b) => a - b) : null },
+  get cutDecorEnabled() { return cutDecorEnabled },
+  get cutVisibility() { return Object.fromEntries(cutVisibility) },
+  get cutPreview() { return cutPreviewGroup },
+  get cutPartMeshes() { return cutPartMeshes },
+  get cutTriangleCount() { return cutPlan ? cutPlan.parts.reduce((s, p) => s + (p.triangleCount || 0), 0) : 0 },
+  openCutPanel,
+  closeCutPanel,
+  exportCutParts,
+  cutFetchPreview,
+  setTargetFps,
+  setAutoRotate,
+  setHoverHighlight(v) {
+    hoverHighlightEnabled = !!v
+    if (hoverHighlightToggle) hoverHighlightToggle.checked = hoverHighlightEnabled
+    updateHoverOutline()
+  },
+  pickHoverAt,
   applySlice,
   resetSlice,
   settings,

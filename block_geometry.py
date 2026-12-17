@@ -264,6 +264,55 @@ for _fam, _ids in _RAW.items():
         BLOCK_FAMILY.setdefault(_id, _fam)
 
 
+def normalize_block_id(block_id):
+    """Normalise a block id typed by the user; namespace defaults to minecraft.
+
+    ``grass`` and ``minecraft:grass`` both become ``minecraft:grass``.  Blank
+    lines and ``#`` comments are ignored.
+    """
+    if not block_id:
+        return None
+    text = str(block_id).strip().lower()
+    if not text or text.startswith('#'):
+        return None
+    if ':' in text:
+        namespace, name = text.split(':', 1)
+        namespace, name = namespace.strip(), name.strip()
+        if not namespace or not name:
+            return None
+        norm = namespace + ':' + name
+    else:
+        norm = 'minecraft:' + text
+    # The pre-1.13 id `minecraft:grass` is `minecraft:grass_block` today; the
+    # UI example documents `grass`, so accept it as the grass block.
+    return 'minecraft:grass_block' if norm == 'minecraft:grass' else norm
+
+
+def parse_blocked_blocks(raw):
+    """Parse the user's blocked block ids (one per line, or a list/set)."""
+    if raw is None:
+        return set()
+    if isinstance(raw, str):
+        parts = raw.replace(',', '\n').replace(';', '\n').splitlines()
+    else:
+        parts = list(raw)
+    blocked = set()
+    for part in parts:
+        norm = normalize_block_id(part)
+        if norm:
+            blocked.add(norm)
+    return blocked
+
+
+def is_blocked_block(block_id, blocked):
+    """True when ``block_id`` is in the normalised ``blocked`` set."""
+    if not blocked or not block_id:
+        return False
+    if block_id in blocked:
+        return True
+    return normalize_block_id(block_id) in blocked
+
+
 def block_family(block_id):
     """Return the geometry family for a block id ('none' if unknown)."""
     if not block_id:

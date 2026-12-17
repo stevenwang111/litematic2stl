@@ -23,6 +23,10 @@ _lock = threading.RLock()
 _resolver = None
 _resolver_key = None
 _atlas_cache = {}
+# Resolved geometry per block state, shared by full-model meshing and the
+# per-piece meshes the smart-cut feature builds.  Keys are
+# (block_id, sorted state properties); cleared whenever the resolver rebuilds.
+_geom_cache = {}
 
 
 def get_resolver():
@@ -53,6 +57,7 @@ def get_resolver():
         _resolver = BlockModelResolver(jar, packs)
         _resolver_key = key
         _atlas_cache.clear()
+        _geom_cache.clear()
         return _resolver
 
 
@@ -232,12 +237,129 @@ def texture_color(texture_ref, resolver=None):
 
 
 # --------------------------------------------------------------------------
+# hidden-face culling
+# --------------------------------------------------------------------------
+# A blueprint is a grid of opaque blocks, so almost every face of a block that
+# touches another full cube is invisible.  Emitting them costs triangles, bytes
+# and browser memory for nothing (a wall of planks is mostly internal faces).
+# The rule below is deliberately geometric and conservative: a quad is dropped
+# only when all four corners lie on the shared boundary plane of its cell and
+# the neighbour across that plane renders as a complete, opaque 1x1x1 cube.
+# Nothing about the support analysis changes: that runs on `occupied`, which is
+# still collected from every block regardless of how many faces survive.
+
+_CULL_EPS = 1e-5
+
+
+def _quad_boundary_dir(quad):
+    """Direction of the cell boundary a quad lies on, or None.
+
+    Returns a unit tuple such as (0, 0, 1) when the quad is flat on the shared
+    plane x/y/z = 1 or 0 of its block cell.  Interior quads (slab tops, stair
+    steps, fence arms ...) and non-axis-aligned quads return None and are kept.
+    """
+    flat = []
+    for axis in range(3):
+        vals = [p[axis] for p in quad]
+        lo = min(vals)
+        hi = max(vals)
+        if hi - lo <= _CULL_EPS:
+            flat.append((axis, (lo + hi) * 0.5))
+    if len(flat) != 1:
+        return None
+    axis, val = flat[0]
+    if abs(val) <= _CULL_EPS:
+        sign = -1
+    elif abs(val - 1.0) <= _CULL_EPS:
+        sign = 1
+    else:
+        return None
+    d = [0, 0, 0]
+    d[axis] = sign
+    return tuple(d)
+
+
+def _covers_full_cube(entries):
+    """True when the entries cover all six faces of the unit cube completely.
+
+    Used to pick neighbours that can hide another block's face.  Derived from
+    the actual quad rectangles rather than the geometry family because the
+    `cube` family also holds thin blocks (pressure plates, candles, ...).
+    """
+    areas = {(0, 1): 0.0, (0, -1): 0.0, (1, 1): 0.0,
+             (1, -1): 0.0, (2, 1): 0.0, (2, -1): 0.0}
+    for entry in entries:
+        quad = entry[0]
+        d = _quad_boundary_dir(quad)
+        if d is None:
+            continue
+        axis = 0 if d[0] else (1 if d[1] else 2)
+        if axis == 0:
+            pts = [(p[1], p[2]) for p in quad]
+        elif axis == 1:
+            pts = [(p[0], p[2]) for p in quad]
+        else:
+            pts = [(p[0], p[1]) for p in quad]
+        area = 0.0
+        for i in range(4):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % 4]
+            area += x1 * y2 - x2 * y1
+        areas[(axis, d[axis])] += abs(area) * 0.5
+    return all(v >= 0.999 for v in areas.values())
+
+
+_GEOM_CACHE_MAX = 60000
+
+
+def get_state_geometry(resolver, block_id, props):
+    """Return ``(directed, covers_full_cube)`` for one block state.
+
+    ``directed`` pairs every quad entry with the cell-boundary direction it
+    lies on (or None); the result is cached so splitting a model into many
+    pieces resolves each distinct block state only once.
+    """
+    props = props or {}
+    key = (block_id, tuple(sorted(props.items())))
+    with _lock:
+        hit = _geom_cache.get(key)
+    if hit is not None:
+        return hit
+    geo = build_model_geometry(resolver, block_id, props)
+    directed = [(entry, _quad_boundary_dir(entry[0])) for entry in geo.entries]
+    info = (directed, _covers_full_cube(geo.entries))
+    with _lock:
+        if len(_geom_cache) >= _GEOM_CACHE_MAX:
+            _geom_cache.clear()
+        _geom_cache[key] = info
+    return info
+
+
+def _block_props(block):
+    """Read a litemapy block's properties (a *method* returning dict_items)."""
+    props = {}
+    try:
+        for k, v in block.properties():
+            props[k] = str(v)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return props
+
+
+# --------------------------------------------------------------------------
 # schematic -> textured mesh
 # --------------------------------------------------------------------------
 
 def build_colored_mesh(filepath, resolver=None, with_support=False,
-                       y_min=None, y_max=None):
+                       y_min=None, y_max=None, blocked=None,
+                       with_block_info=False):
     """Convert a schematic into mesh data.
+
+    ``blocked`` is an optional user block list (raw text or set of ids); those
+    blocks are treated as air everywhere: not meshed, not occluding neighbours
+    and not counted as occupied for the support check.  ``with_block_info``
+    also returns the per-triangle -> block-cell table the viewer uses to label
+    and outline the block under the cursor.
 
     Returns a dict::
 
@@ -261,11 +383,12 @@ def build_colored_mesh(filepath, resolver=None, with_support=False,
     kept, which is the full model in practice.
     """
     from schematic_io import EmptyRange, load_schematic
-    from block_geometry import block_family
+    from block_geometry import block_family, is_blocked_block, parse_blocked_blocks
 
     resolver = resolver or get_resolver()
     if resolver is None:
         return None
+    blocked = parse_blocked_blocks(blocked)
 
     try:
         schem = load_schematic(filepath, y_min=y_min, y_max=y_max)
@@ -297,6 +420,14 @@ def build_colored_mesh(filepath, resolver=None, with_support=False,
     mat_index = {}
     occupied = set()
     layers = []
+    blocked_count = 0
+    # Optional pick table: one record per block that actually emits a face,
+    # and one record index per triangle (2 triangles per quad).
+    block_palette = [] if with_block_info else None
+    block_pal_index = {} if with_block_info else None
+    block_cells = array('i') if with_block_info else None
+    block_pal = array('H') if with_block_info else None
+    tri_blocks = array('I') if with_block_info else None
 
     def material_for(texture_ref):
         if texture_ref in mat_index:
@@ -310,6 +441,39 @@ def build_colored_mesh(filepath, resolver=None, with_support=False,
         })
         return idx
 
+    # Pre-pass: resolve each distinct block state once (geometry + whether it
+    # is a complete opaque cube), and remember where those full cubes sit so
+    # the emit pass can drop hidden faces with a single set lookup.  Only the
+    # requested layer range is scanned: a layer-ranged export must keep the
+    # faces on its own top/bottom cut, so blocks outside the range never count
+    # as occluders.
+    state_cache = {}
+    full_cube_cells = set()
+    for y in range(low, high + 1):
+        for region, yr in zip(regions, y_ranges):
+            if y < yr.start or y >= yr.stop:
+                continue
+            for x in region.range_x():
+                for z in region.range_z():
+                    block = region[x, y, z]
+                    bid = block.id
+                    if not bid or bid == 'minecraft:air':
+                        continue
+                    if is_blocked_block(bid, blocked):
+                        blocked_count += 1
+                        continue
+                    if block_family(bid) == 'none':
+                        continue
+
+                    props = _block_props(block)
+                    key = (bid, tuple(sorted(props.items())))
+                    info = state_cache.get(key)
+                    if info is None:
+                        info = get_state_geometry(resolver, bid, props)
+                        state_cache[key] = info
+                    if info[1]:
+                        full_cube_cells.add((x, y, z))
+
     for y in range(low, high + 1):
         before = len(faces)
         # y outermost: a layer's triangles end up adjacent in `faces`
@@ -322,23 +486,39 @@ def build_colored_mesh(filepath, resolver=None, with_support=False,
                     bid = block.id
                     if not bid or bid == 'minecraft:air':
                         continue
+                    if is_blocked_block(bid, blocked):
+                        continue
                     if block_family(bid) == 'none':
                         continue
 
-                    props = {}
-                    try:
-                        for k, v in block.properties():
-                            props[k] = str(v)
-                    except (AttributeError, TypeError, ValueError):
-                        pass
-
-                    geo = build_model_geometry(resolver, bid, props)
-                    if not geo.entries:
+                    props = _block_props(block)
+                    key = (bid, tuple(sorted(props.items())))
+                    info = state_cache.get(key)
+                    if info is None:
+                        continue
+                    directed = info[0]
+                    if not directed:
                         continue
 
+                    # occupancy still includes every non-empty block, so the
+                    # support check sees the exact same solid set as before
                     occupied.add((x, y, z))
 
-                    for quad, face_name, normal, uv_quad, tex_ref in geo.entries:
+                    record = -1
+                    for (quad, face_name, normal, uv_quad, tex_ref), direction in directed:
+                        if direction is not None:
+                            nx, ny, nz = direction
+                            if (x + nx, y + ny, z + nz) in full_cube_cells:
+                                continue
+                        if with_block_info and record < 0:
+                            pidx = block_pal_index.get(bid)
+                            if pidx is None:
+                                pidx = len(block_palette)
+                                block_pal_index[bid] = pidx
+                                block_palette.append(bid)
+                            record = len(block_pal)
+                            block_cells.extend((x, y, z))
+                            block_pal.append(pidx)
                         mi = material_for(tex_ref)
                         # two triangles per quad
                         for tri in ((0, 1, 2), (0, 2, 3)):
@@ -348,6 +528,8 @@ def build_colored_mesh(filepath, resolver=None, with_support=False,
                                 normals.extend(normal)
                                 uvs.extend(uv_quad[k])
                             faces.append(mi)
+                            if with_block_info:
+                                tri_blocks.append(record)
 
         if len(faces) > before:
             layers.append([y, len(faces) - before])
@@ -361,7 +543,15 @@ def build_colored_mesh(filepath, resolver=None, with_support=False,
         'layers': layers,
         'layerRange': [full_min, full_max],
         'blockCount': len(occupied),
+        'blockedCount': blocked_count,
     }
+    if with_block_info:
+        data.update({
+            'blockPalette': block_palette,
+            'blockCells': block_cells,
+            'blockPaletteIdx': block_pal,
+            'triangleBlocks': tri_blocks,
+        })
 
     if with_support:
         from support_check import analyze
@@ -371,13 +561,15 @@ def build_colored_mesh(filepath, resolver=None, with_support=False,
     return data
 
 
-def export_3mf(filepath, y_min=None, y_max=None, name=None, seat=True):
+def export_3mf(filepath, y_min=None, y_max=None, name=None, seat=True,
+               blocked=None):
     """Build a coloured 3MF file from a schematic (optionally layer-ranged).
 
     ``seat`` moves the lowest exported layer to Y = 0.  A middle layer range
     otherwise sits at its original height and slicers treat the plate as empty.
     """
-    data = build_colored_mesh(filepath, y_min=y_min, y_max=y_max)
+    data = build_colored_mesh(filepath, y_min=y_min, y_max=y_max,
+                              blocked=blocked)
     if data is None or not data['faces']:
         return None
 
